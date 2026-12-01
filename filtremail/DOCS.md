@@ -80,7 +80,10 @@ de l'app) permet, depuis n'importe quel navigateur connecté à Home Assistant :
   leurs mails reviennent aussitôt dans la boîte de réception.
 
 - **Liste noire** : bloquer une adresse ou un domaine (ses mails vont en attente, sans défi).
-- **Sauvegarde** : exporter en .json (listes, domaines, réglages des boîtes — jamais les mots de passe) ou en .csv pour Excel, et réimporter une sauvegarde.
+- **Sauvegarde** : exporter en .json (listes, domaines, réglages des boîtes) ou en .csv pour Excel,
+  et réimporter une sauvegarde. Avec une **phrase secrète**, les mots de passe des boîtes sont inclus,
+  chiffrés (scrypt + HMAC-SHA256) ; à l'import, la même phrase recrée les boîtes manquantes avec leur
+  mot de passe. La phrase n'est enregistrée nulle part : sans elle, les mots de passe sont perdus.
 
 Dans les listes, cochez des lignes (ou « tout cocher » sur les résultats d'une recherche) puis
 **Supprimer la sélection**.

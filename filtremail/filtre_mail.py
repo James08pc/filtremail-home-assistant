@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -1316,6 +1316,64 @@ def config_exportable(cfg: dict) -> dict:
     }
 
 
+CHAMPS_COMPTE = ("nom", "adresse", "mot_de_passe", "fournisseur", "imap_serveur", "imap_port",
+                 "smtp_serveur", "smtp_port", "alias")
+FOURNISSEURS_FORMULAIRE = {"auto", "autre", *FOURNISSEURS}
+
+
+def supervisor(methode: str, chemin: str, corps: dict | None = None) -> dict:
+    """Appel à l'API Supervisor de Home Assistant (réservé à l'app : jeton SUPERVISOR_TOKEN)."""
+    import os
+    import urllib.request
+    jeton = os.environ.get("SUPERVISOR_TOKEN")
+    if not jeton:
+        raise RuntimeError("API Home Assistant indisponible (FiltreMail ne tourne pas comme app)")
+    req = urllib.request.Request(f"http://supervisor{chemin}", method=methode,
+                                 data=json.dumps(corps).encode() if corps is not None else None,
+                                 headers={"Authorization": f"Bearer {jeton}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def restaurer_comptes(comptes: list[dict]) -> tuple[list[str], list[str]]:
+    """Ajoute à la configuration de l'app les boîtes absentes (mot de passe compris), puis
+    redémarre l'app. Renvoie (ajoutées, déjà présentes)."""
+    options = supervisor("GET", "/addons/self/info")["data"]["options"]
+    presentes = {(c.get("adresse") or "").lower() for c in options.get("comptes") or []}
+    ajoutees, deja = [], []
+    for c in comptes:
+        adresse = (c.get("adresse") or "").strip().lower()
+        if not adresse or not c.get("mot_de_passe"):
+            continue
+        if adresse in presentes:
+            deja.append(adresse)
+            continue
+        nouveau = {k: c[k] for k in CHAMPS_COMPTE if c.get(k) not in (None, "")}
+        nouveau["nom"] = nouveau.get("nom") or adresse
+        nouveau["adresse"] = adresse
+        if nouveau.get("fournisseur") not in FOURNISSEURS_FORMULAIRE:
+            nouveau.pop("fournisseur", None)
+        for port in ("imap_port", "smtp_port"):
+            if port in nouveau:
+                nouveau[port] = int(nouveau[port])
+        options.setdefault("comptes", []).append(nouveau)
+        presentes.add(adresse)
+        ajoutees.append(adresse)
+    if ajoutees:
+        supervisor("POST", "/addons/self/options", {"options": options})
+        log.info("sauvegarde : %d boîte(s) ajoutée(s) à la configuration (%s), redémarrage de l'app",
+                 len(ajoutees), ", ".join(ajoutees))
+
+        def redemarrer():
+            time.sleep(3)   # laisse partir la réponse à la page avant le redémarrage
+            try:
+                supervisor("POST", "/addons/self/restart")
+            except Exception as e:
+                log.error("redémarrage de l'app impossible : %s", e)
+        threading.Thread(target=redemarrer, daemon=True).start()
+    return ajoutees, deja
+
+
 def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
                         hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
     """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
@@ -1325,7 +1383,9 @@ def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: 
                             lambda v: autoriser_et_liberer(cfg, chemin_db, mes_adresses, v, "manuel"),
                             ORIGINES,
                             lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a),
-                            lambda: config_exportable(cfg), ORIGINES_NOIRE)
+                            lambda: config_exportable(cfg), ORIGINES_NOIRE,
+                            lambda: {c["adresse"].lower(): c["mot_de_passe"] for c in cfg["comptes"]},
+                            restaurer_comptes)
     return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
 
 

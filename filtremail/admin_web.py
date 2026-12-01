@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
+import coffre
+
 log = logging.getLogger("filtre_mail")
 
 IP_INGRESS = {"172.30.32.2"}
@@ -62,7 +64,11 @@ class Admin:
 
     def __init__(self, ouvrir_base: Callable, autoriser_et_liberer: Callable[[str], int],
                  origines: dict[str, str], renvoyer_defi: Callable[[str], str | None] | None = None,
-                 config_export: Callable[[], dict] | None = None, origines_noire: dict[str, str] | None = None):
+                 config_export: Callable[[], dict] | None = None, origines_noire: dict[str, str] | None = None,
+                 mots_de_passe: Callable[[], dict[str, str]] | None = None,
+                 restaurer_comptes: Callable[[list[dict]], tuple[list[str], list[str]]] | None = None):
+        self.mots_de_passe = mots_de_passe          # () -> {adresse: mot de passe}
+        self.restaurer_comptes = restaurer_comptes  # (comptes avec mot de passe) -> (ajoutées, déjà présentes)
         self.ouvrir_base = ouvrir_base                    # () -> Base
         self.autoriser_et_liberer = autoriser_et_liberer  # (valeur) -> nb d'expéditeurs remis
         self.origines = origines
@@ -180,16 +186,23 @@ class Admin:
         return 200, {"message": f"Nouveau mail de confirmation envoyé à {adresse}."}
 
     # ---------- sauvegarde
-    def exporter(self) -> dict:
+    def exporter(self, phrase: str = "") -> dict:
+        """Sauvegarde complète. Avec une phrase secrète, les mots de passe sont inclus, chiffrés."""
         etat = self.etat()
         garder = ("valeur", "source", "date")
-        return {
+        sauvegarde = {
             "format": "filtremail", "version": 1, "exporte_le": maintenant(),
-            "note": "Les mots de passe des boîtes ne sont jamais inclus dans la sauvegarde.",
+            "note": "Mots de passe absents de cette sauvegarde.",
             "liste_blanche": [{k: e[k] for k in garder} for e in etat["liste_blanche"]],
             "liste_noire": [{k: e[k] for k in garder} for e in etat["liste_noire"]],
             "configuration": self.config_export(),
         }
+        if phrase and self.mots_de_passe:
+            clair = json.dumps(self.mots_de_passe(), ensure_ascii=False).encode()
+            sauvegarde["mots_de_passe_chiffres"] = coffre.chiffrer(clair, phrase)
+            sauvegarde["note"] = ("Mots de passe des boîtes chiffrés avec votre phrase secrète "
+                                  "(scrypt + HMAC-SHA256). Sans elle, ils sont illisibles.")
+        return sauvegarde
 
     def exporter_csv(self) -> bytes:
         etat = self.etat()
@@ -201,11 +214,22 @@ class Admin:
                 w.writerow([nom, e["valeur"], e["origine"], (e["date"] or "")[:10]])
         return ("﻿" + sortie.getvalue()).encode("utf-8")   # BOM : Excel lit les accents
 
-    def importer(self, donnees) -> tuple[int, dict]:
+    def importer(self, donnees, phrase: str = "") -> tuple[int, dict]:
         if not isinstance(donnees, dict) or not any(
                 k in donnees for k in ("liste_blanche", "liste_noire", "configuration")):
             return 400, {"erreur": "Ce fichier n'est pas une sauvegarde FiltreMail."}
         conf = donnees.get("configuration") if isinstance(donnees.get("configuration"), dict) else {}
+        # Mots de passe : vérifiés AVANT toute modification, pour qu'une erreur de phrase ne laisse
+        # pas un import à moitié fait
+        mots = None
+        bloc = donnees.get("mots_de_passe_chiffres")
+        if isinstance(bloc, dict) and phrase:
+            try:
+                mots = json.loads(coffre.dechiffrer(bloc, phrase))
+            except coffre.PhraseIncorrecte as e:
+                return 400, {"erreur": str(e) + " Rien n'a été importé."}
+            except ValueError as e:
+                return 400, {"erreur": str(e)}
 
         def entrees(liste, extra_config):
             for e in liste if isinstance(liste, list) else []:
@@ -240,15 +264,33 @@ class Admin:
             base.db.commit()
         finally:
             base.db.close()
-        comptes = [c.get("adresse") for c in conf.get("comptes") or [] if isinstance(c, dict) and c.get("adresse")]
+        comptes = [c for c in conf.get("comptes") or [] if isinstance(c, dict) and c.get("adresse")]
         msg = (f"Import terminé : {compte['blanche'][0]} entrée(s) ajoutée(s) à la liste blanche "
                f"({compte['blanche'][1]} déjà présente(s)), {compte['noire'][0]} à la liste noire "
                f"({compte['noire'][1]} déjà présente(s)).")
         if refusees:
             msg += f" {refusees} entrée(s) ignorée(s) (invalides ou domaine de messagerie grand public)."
-        if comptes:
-            msg += (f" Boîtes présentes dans la sauvegarde : {', '.join(comptes)} — à recréer dans la "
-                    "configuration de l'app si besoin (les mots de passe ne sont pas sauvegardés).")
+        if comptes and isinstance(mots, dict) and self.restaurer_comptes:
+            avec_mdp = [{**c, "mot_de_passe": mots.get(str(c["adresse"]).lower())} for c in comptes]
+            try:
+                ajoutees, deja = self.restaurer_comptes([c for c in avec_mdp if c["mot_de_passe"]])
+            except Exception as e:
+                log.error("administration : restauration des boîtes impossible : %s", e)
+                msg += f" Boîtes non restaurées : {e}."
+            else:
+                if ajoutees:
+                    msg += (f" {len(ajoutees)} boîte(s) ajoutée(s) à la configuration avec leur mot de passe "
+                            f"({', '.join(ajoutees)}) : l'app redémarre, rechargez la page dans une minute.")
+                if deja:
+                    msg += f" {len(deja)} boîte(s) déjà configurée(s), laissée(s) telle(s) quelle(s)."
+        elif comptes:
+            noms = ", ".join(str(c["adresse"]) for c in comptes)
+            if isinstance(bloc, dict):
+                msg += (f" Boîtes ({noms}) non restaurées : indiquez la phrase secrète de la sauvegarde "
+                        "pour les recréer avec leur mot de passe.")
+            else:
+                msg += (f" Boîtes présentes dans la sauvegarde : {noms} — sauvegarde sans mots de passe, "
+                        "à recréer dans la configuration de l'app si besoin.")
         log.info("administration : %s", msg)
         return 200, {"message": msg}
 
@@ -273,7 +315,7 @@ nav button.actif{background:var(--accent);border-color:var(--accent);color:#fff}
 background:var(--accent2);color:var(--texte);font-size:.8rem}
 .carte{background:var(--carte);border:1px solid var(--bord);border-radius:10px;padding:16px}
 .outils{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
-input[type=text],input[type=search]{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--bord);
+input[type=text],input[type=search],input[type=password]{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--bord);
 border-radius:8px;background:var(--carte);color:var(--texte);font-size:.95rem}
 input[type=checkbox]{width:18px;height:18px;cursor:pointer;accent-color:var(--accent)}
 button.action{padding:9px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;
@@ -488,9 +530,36 @@ $("#f-import").onsubmit = async ev => {
   let contenu;
   try { contenu = JSON.parse(await f.text()); }
   catch (e) { message("Ce fichier n'est pas une sauvegarde FiltreMail (JSON illisible).", false); return; }
+  const phrase = $("#phrase-import").value;
+  if (contenu.mots_de_passe_chiffres && !phrase &&
+      !confirm("Cette sauvegarde contient des mots de passe chiffrés, mais aucune phrase secrète n'est saisie : les boîtes ne seront pas recréées.\nContinuer quand même ?")) return;
   if (!confirm("Importer « " + f.name + " » ?\nLes entrées sont ajoutées à vos listes ; rien n'est supprimé.")) return;
-  await appeler("api/import", {donnees: contenu});
+  message("Import en cours…", true);
+  await appeler("api/import", {donnees: contenu, phrase});
   $("#fichier").value = "";
+  $("#phrase-import").value = "";
+};
+$("#f-export").onsubmit = async ev => {
+  ev.preventDefault();
+  const phrase = $("#phrase-export").value;
+  if (phrase !== $("#phrase-export2").value) { message("Les deux phrases secrètes ne sont pas identiques.", false); return; }
+  if (phrase && phrase.length < 8) { message("La phrase secrète doit contenir au moins 8 caractères.", false); return; }
+  if (!phrase && !confirm("Aucune phrase secrète : la sauvegarde ne contiendra pas les mots de passe des boîtes.\nContinuer ?")) return;
+  message("Préparation de la sauvegarde…", true);
+  try {
+    const r = await fetch("api/export", {method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json", "X-FiltreMail": "admin"}, body: JSON.stringify({phrase})});
+    if (!r.ok) { const j = await r.json(); message(j.erreur || "Export impossible.", false); return; }
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "filtremail-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    message(phrase ? "Sauvegarde téléchargée, mots de passe chiffrés. Conservez bien votre phrase secrète."
+                   : "Sauvegarde téléchargée (sans mots de passe).", true);
+    $("#phrase-export").value = ""; $("#phrase-export2").value = "";
+  } catch (e) { message("Erreur pendant l'export.", false); }
 };
 charger();
 """
@@ -529,14 +598,21 @@ def page_admin(nonce: str) -> bytes:
 <section id="p-sauvegarde" class="carte cache">
 <div class="bloc"><h2>Exporter</h2>
 <p class="aide">La sauvegarde complète contient la liste blanche, la liste noire, les domaines et adresses
-de la configuration et le réglage de vos boîtes, <b>sans les mots de passe</b>. Elle peut être réimportée
-ici ou dans une autre installation de FiltreMail.</p>
-<a class="action" href="api/export" download="filtremail-{jour}.json">Sauvegarde complète (.json)</a>
+de la configuration et le réglage de vos boîtes. Pour y inclure les <b>mots de passe des boîtes</b>,
+choisissez une phrase secrète (8 caractères minimum, une petite phrase est idéale) : ils sont alors
+<b>chiffrés</b> et illisibles sans elle. Laissez vide pour une sauvegarde sans mots de passe.
+<b>Notez la phrase</b> : elle n'est enregistrée nulle part, sans elle les mots de passe sont perdus.</p>
+<form id="f-export" class="outils" autocomplete="off">
+<input id="phrase-export" type="password" placeholder="Phrase secrète (facultative)" autocomplete="new-password">
+<input id="phrase-export2" type="password" placeholder="Répétez la phrase secrète" autocomplete="new-password">
+<button class="action" type="submit">Sauvegarde complète (.json)</button></form>
 <a class="action second" href="api/export.csv" download="filtremail-listes-{jour}.csv">Listes pour Excel (.csv)</a></div>
 <div class="bloc"><h2>Importer</h2>
 <p class="aide">Ajoute les entrées d'une sauvegarde .json à vos listes. Rien n'est supprimé, les entrées déjà
-présentes sont conservées. Les boîtes mail, elles, se recréent dans la configuration de l'app.</p>
-<form id="f-import" class="outils"><input id="fichier" type="file" accept=".json,application/json">
+présentes sont conservées. Avec la phrase secrète de la sauvegarde, les boîtes absentes de la configuration
+sont recréées avec leur mot de passe (l'app redémarre alors toute seule).</p>
+<form id="f-import" class="outils" autocomplete="off"><input id="fichier" type="file" accept=".json,application/json">
+<input id="phrase-import" type="password" placeholder="Phrase secrète de la sauvegarde (si elle en a une)" autocomplete="off">
 <button class="action" type="submit">Importer</button></form></div>
 </section>
 </main>
@@ -611,22 +687,35 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
                 return
             longueur = int(self.headers.get("Content-Length") or 0)
             limite = TAILLE_MAX_IMPORT if self.chemin() == "/api/import" else TAILLE_MAX
+            if longueur > limite:
+                self.close_connection = True
+                return self.json(413, {"erreur": "Fichier trop gros."})
+            brut = self.rfile.read(longueur)
             # En-tête personnalisé + JSON : un formulaire d'un autre site ne peut pas forger la requête
-            if (self.headers.get("X-FiltreMail") != "admin" or longueur > limite
+            if (self.headers.get("X-FiltreMail") != "admin"
                     or not (self.headers.get("Content-Type") or "").startswith("application/json")):
-                return self.json(400, {"erreur": "Requête refusée (fichier trop gros ?)."})
+                return self.json(400, {"erreur": "Requête refusée."})
             try:
-                corps = json.loads(self.rfile.read(longueur) or b"{}")
+                corps = json.loads(brut or b"{}")
                 if not isinstance(corps, dict):
                     return self.json(400, {"erreur": "Requête refusée."})
                 valeur = str(corps.get("valeur", ""))
+                phrase = str(corps.get("phrase") or "")
+                if self.chemin() == "/api/export":
+                    if phrase and len(phrase) < coffre.LONGUEUR_MIN:
+                        return self.json(400, {"erreur": f"La phrase secrète doit contenir au moins "
+                                                         f"{coffre.LONGUEUR_MIN} caractères."})
+                    log.info("administration : sauvegarde exportée (%s)",
+                             "mots de passe chiffrés" if phrase else "sans mots de passe")
+                    return self.json(200, admin.exporter(phrase),
+                                     fichier=f"filtremail-{datetime.now():%Y-%m-%d}.json")
                 actions = {
                     "/api/autoriser": lambda: admin.autoriser(valeur),
                     "/api/bloquer": lambda: admin.bloquer(valeur),
                     "/api/retirer": lambda: admin.retirer(corps.get("valeurs") or valeur,
                                                           str(corps.get("liste") or "blanche")),
                     "/api/renvoyer": lambda: admin.renvoyer(valeur),
-                    "/api/import": lambda: admin.importer(corps.get("donnees")),
+                    "/api/import": lambda: admin.importer(corps.get("donnees"), phrase),
                 }
                 action = actions.get(self.chemin())
                 if not action:

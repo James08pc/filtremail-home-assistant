@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.10.0
+
+- Sauvegarde : les mots de passe des boîtes peuvent être inclus, chiffrés avec une phrase secrète choisie à l'export (scrypt + HMAC-SHA256, jamais en clair). Sans phrase, la sauvegarde reste sans mots de passe.
+- Import avec la phrase secrète : les boîtes absentes de la configuration sont recréées avec leur mot de passe, puis l'app redémarre seule. Une phrase incorrecte n'importe rien.
+- L'app accède à sa propre configuration (`hassio_api`) pour cette restauration.
+
 ## 1.9.1
 
 - Serveurs qui rangent les dossiers sous « INBOX. » ou « INBOX/ » (Dovecot, Courier…) : le dossier d'attente est créé au bon endroit (préfixe NAMESPACE, ou essai avec INBOX en secours). Avant, la création échouait et la boîte n'était pas filtrée.

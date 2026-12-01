@@ -576,6 +576,44 @@ class TestAdmin(AvecFauxServeur):
         self.assertIn("0 entrée(s) ajoutée(s) à la liste blanche", r["message"], "réimport sans doublon")
         self.assertEqual(self.post("/api/import", {"donnees": {"autre": 1}})[0], 400)
 
+    def test_sauvegarde_avec_mots_de_passe_chiffres(self):
+        import json
+        phrase = "ma petite phrase secrète"
+        statut, r = self.post("/api/export", {"phrase": "court"})
+        self.assertEqual(statut, 400, "phrase trop courte")
+        statut, export = self.post("/api/export", {"phrase": phrase})
+        self.assertEqual(statut, 200)
+        texte = json.dumps(export)
+        self.assertIn("mots_de_passe_chiffres", export)
+        self.assertNotIn('"x"', texte.replace('"x@gmail.com"', ""), "mot de passe absent en clair")
+        self.assertNotIn("mot_de_passe\"", texte)
+        # Restauration : la configuration actuelle (vue par l'API Supervisor) n'a qu'une boîte
+        appels = []
+        options = {"comptes": [{"nom": "Autre", "adresse": "autre@exemple.fr", "mot_de_passe": "y"}]}
+
+        def faux_supervisor(methode, chemin, corps=None):
+            appels.append((methode, chemin, corps))
+            return {"data": {"options": json.loads(json.dumps(options))}} if methode == "GET" else {}
+        with mock.patch.object(fm, "supervisor", faux_supervisor), mock.patch.object(fm.time, "sleep"):
+            statut, r = self.post("/api/import", {"donnees": export, "phrase": "mauvaise phrase !"})
+            self.assertEqual(statut, 400)
+            self.assertIn("incorrecte", r["erreur"])
+            self.assertEqual(appels, [], "rien n'est touché avec une mauvaise phrase")
+            statut, r = self.post("/api/import", {"donnees": export, "phrase": phrase})
+            self.assertEqual(statut, 200, r)
+            self.assertIn("1 boîte(s) ajoutée(s)", r["message"])
+            import time as t
+            t.sleep(0.2)   # fil de redémarrage
+        post = [c for c in appels if c[1] == "/addons/self/options"][0][2]["options"]
+        ajoutee = post["comptes"][-1]
+        self.assertEqual((ajoutee["adresse"], ajoutee["mot_de_passe"]), (MOI, "x"))
+        self.assertEqual(post["comptes"][0]["adresse"], "autre@exemple.fr", "boîte existante conservée")
+        self.assertIn(("POST", "/addons/self/restart", None), appels)
+        # Sans phrase : les listes sont importées, les boîtes non
+        with mock.patch.object(fm, "supervisor", faux_supervisor):
+            statut, r = self.post("/api/import", {"donnees": export})
+        self.assertIn("indiquez la phrase secrète", r["message"])
+
     def test_hors_ingress_refuse(self):
         racine = self.demarrer({"172.30.32.2"})
         self.assertEqual(self.requete("/", racine=racine)[0], 403)
@@ -628,6 +666,22 @@ class TestOutils(unittest.TestCase):
                                                          lien="https://a.duckdns.org/filtremail/v/" + "0f" * 16))
         for mot in fm.MOTS:
             self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
+
+    def test_coffre(self):
+        import coffre
+        bloc = coffre.chiffrer("mot de passe é#%".encode(), "phrase secrète")
+        self.assertEqual(coffre.dechiffrer(bloc, "phrase secrète").decode(), "mot de passe é#%")
+        self.assertNotEqual(coffre.chiffrer(b"a", "phrase secrete")["sel"],
+                            coffre.chiffrer(b"a", "phrase secrete")["sel"], "sel aléatoire")
+        with self.assertRaises(coffre.PhraseIncorrecte):
+            coffre.dechiffrer(bloc, "Phrase secrète")
+        modifie = dict(bloc, donnees=bloc["donnees"][:-4] + "AAA=")
+        with self.assertRaises(coffre.PhraseIncorrecte):
+            coffre.dechiffrer(modifie, "phrase secrète")
+        with self.assertRaises(ValueError):
+            coffre.dechiffrer(dict(bloc, n=2 ** 30), "phrase secrète")
+        with self.assertRaises(ValueError):
+            coffre.chiffrer(b"a", "court")
 
     def test_fournisseurs(self):
         def compte(**k):
