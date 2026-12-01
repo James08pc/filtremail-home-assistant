@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2
+
+- Journal : chaque mail accepté est noté avec la raison (« vous lui avez déjà écrit »,
+  liste blanche, défi réussi, approbation manuelle, votre propre adresse).
+- Journal : confirmation que l'écoute IDLE est active, et signalement de chaque nouveau mail.
+
 ## 1.1.1
 
 - Simulation : un seul défi affiché par expéditeur, comme en fonctionnement réel.

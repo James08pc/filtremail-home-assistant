@@ -41,7 +41,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -274,13 +274,17 @@ class Base:
         return cur.rowcount > 0
 
     def est_autorise(self, adresse: str) -> bool:
+        return self.pourquoi_autorise(adresse) is not None
+
+    def pourquoi_autorise(self, adresse: str) -> tuple[str, str] | None:
+        """(entrée de la liste blanche, origine) qui autorise cette adresse, ou None."""
         dom = domaine_de(adresse)
         candidats = [adresse, "@" + dom]
         parties = dom.split(".")
         candidats += ["@" + ".".join(parties[i:]) for i in range(1, len(parties) - 1)]
         q_ = ",".join("?" * len(candidats))
-        return self.db.execute(f"SELECT 1 FROM liste_blanche WHERE valeur IN ({q_})",
-                               candidats).fetchone() is not None
+        return self.db.execute(f"SELECT valeur, source FROM liste_blanche WHERE valeur IN ({q_})",
+                               candidats).fetchone()
 
     def liste(self):
         return self.db.execute("SELECT valeur, source, ajoute_le FROM liste_blanche ORDER BY valeur").fetchall()
@@ -355,6 +359,7 @@ class Compte:
         self.dossier_corbeille = cfg.get("dossier_corbeille")
         self.quarantaine_existe = False
         self.idle_absent_signale = False
+        self.idle_confirme = False
 
     # ---------- connexion
     def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
@@ -398,6 +403,9 @@ class Compte:
             ligne = imap.readline()
             if not ligne.startswith(b"+"):
                 raise RuntimeError(f"IDLE refusé par le serveur : {ligne!r}")
+            if not self.idle_confirme:
+                log.info("[%s] IDLE actif : en écoute des nouveaux mails", self.nom)
+                self.idle_confirme = True
             fin = time.monotonic() + delai
             while True:
                 reste = fin - time.monotonic()
@@ -408,7 +416,7 @@ class Compte:
                 if not ligne or ligne.startswith(b"* BYE"):
                     raise ConnectionError("connexion IDLE fermée par le serveur")
                 if re.match(rb"\* \d+ (EXISTS|RECENT)", ligne):
-                    log.debug("[%s] IDLE : nouveau mail signalé", self.nom)
+                    log.info("[%s] IDLE : nouveau mail signalé par le serveur", self.nom)
                     return True
         except TimeoutError:
             return False
@@ -614,6 +622,7 @@ class Compte:
                 log.info("[%s] EN ATTENTE (votre adresse usurpée : %s) — %s", self.nom, raison, sujet)
                 self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
                 return ("isoler", None)
+            log.info("[%s] ACCEPTÉ (votre propre adresse)  %s — %s", self.nom, adresse, sujet)
             return ("garder", None)
         dom = domaine_de(adresse)
         if any(adresse == n.lower() or dom == n.lower().lstrip("@") or dom.endswith("." + n.lower().lstrip("@"))
@@ -621,7 +630,12 @@ class Compte:
             log.info("[%s] LISTE NOIRE  %s — %s", self.nom, adresse, sujet)
             self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
             return ("isoler", None)
-        if self.base.est_autorise(adresse):
+        motif = self.base.pourquoi_autorise(adresse)
+        if motif:
+            origines = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
+                        "défi": "a répondu au défi", "manuel": "approuvé à la main"}
+            log.info("[%s] ACCEPTÉ (%s : %s)  %s — %s", self.nom, origines.get(motif[1], motif[1]),
+                     motif[0], adresse, sujet)
             return ("garder", None)
 
         defi = self.base.defi(adresse)

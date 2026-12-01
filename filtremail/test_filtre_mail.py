@@ -182,7 +182,10 @@ class TestFiltre(AvecFauxServeur):
         self.assertIn("En attente", s.dossiers)
         self.assertTrue(self.base.est_autorise("ami@exemple.fr"))
 
-        s.ajouter("INBOX", fabriquer("Ami <ami@exemple.fr>", "De l'ami"))
+        with self.assertLogs("filtre_mail", "INFO") as journal:
+            s.ajouter("INBOX", fabriquer("Ami <ami@exemple.fr>", "De l'ami"))
+            self.cycle()
+        self.assertTrue(any("ACCEPTÉ (vous lui avez déjà écrit" in l for l in journal.output), journal.output)
         s.ajouter("INBOX", fabriquer("Inconnu <inconnu@ailleurs.fr>", "Devis"))
         s.ajouter("INBOX", fabriquer("Promo <promo@shop.com>", "-50%",
                                      entetes={"List-Unsubscribe": "<mailto:u@shop.com>"}))
