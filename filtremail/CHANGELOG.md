@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0
+
+- Le mail de confirmation envoyé aux inconnus est mis en page en HTML (bouton « Confirmer mon adresse », mot de secours encadré). La version texte reste incluse pour les messageries sans HTML.
+
 ## 1.4.0
 
 - Page web de validation : le défi contient un lien vers une page où l'expéditeur recopie
