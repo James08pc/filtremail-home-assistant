@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9.1
+
+- Serveurs qui rangent les dossiers sous « INBOX. » ou « INBOX/ » (Dovecot, Courier…) : le dossier d'attente est créé au bon endroit (préfixe NAMESPACE, ou essai avec INBOX en secours). Avant, la création échouait et la boîte n'était pas filtrée.
+- Échec de création du dossier d'attente signalé en erreur dans le journal.
+
 ## 1.9.0
 
 - Page d'administration : cases à cocher (une par une ou « tout cocher » sur les résultats de la recherche) et bouton « Supprimer la sélection ».

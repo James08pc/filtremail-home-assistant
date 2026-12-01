@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -542,7 +542,8 @@ class Compte:
         self.nom = cfg.get("nom") or self.adresse
         self.mes_adresses = toutes_mes_adresses
         self.simulation = bool(glob.get("simulation"))
-        self.quarantaine = glob["dossier_quarantaine"]
+        self.quarantaine_base = glob["dossier_quarantaine"]
+        self.quarantaine = self.quarantaine_base   # nom complet, préfixe éventuel compris (voir detecter_dossiers)
         self.imap: imaplib.IMAP4_SSL | None = None
         self.dossier_envoyes = cfg.get("dossier_envoyes")
         self.dossier_corbeille = cfg.get("dossier_corbeille")
@@ -658,18 +659,61 @@ class Compte:
         if not self.dossier_corbeille:
             self.dossier_corbeille = trouver("\\trash", ["corbeille", "trash", "éléments supprimés",
                                                          "deleted items", "papierkorb"])
-        existe = any(imap_utf7_decoder(n).lower() == self.quarantaine.lower() for _, n in liste)
-        self.quarantaine_existe = existe or not self.simulation
-        if not existe:
+        # Certains serveurs (Dovecot, Courier…) rangent tous les dossiers sous « INBOX. » ou « INBOX/ »
+        prefixe = self.prefixe_personnel()
+        voulu = self.quarantaine_base.lower()
+        existant = None
+        for _, n in liste:
+            dec = imap_utf7_decoder(n)
+            if dec.lower() in (voulu, (prefixe + self.quarantaine_base).lower()):
+                existant = dec
+                break
+        self.quarantaine = existant or prefixe + self.quarantaine_base
+        self.quarantaine_existe = existant is not None or not self.simulation
+        if not existant:
             if self.simulation:
                 log.info("[%s] (simulation) le dossier « %s » serait créé", self.nom, self.quarantaine)
             else:
-                typ, _ = self.imap.create(q(self.quarantaine))
-                log.info("[%s] dossier « %s » créé (%s)", self.nom, self.quarantaine, typ)
-                try:
-                    self.imap.subscribe(q(self.quarantaine))
-                except Exception:
-                    pass
+                typ, data = self.imap.create(q(self.quarantaine))
+                if typ != "OK" and not prefixe:
+                    # Serveur sans NAMESPACE qui exige malgré tout le préfixe INBOX
+                    delim = next((d for _, n, d in self.dossiers_avec_delimiteur() if n.upper() == "INBOX"), "/")
+                    essai = "INBOX" + delim + self.quarantaine_base
+                    typ2, data2 = self.imap.create(q(essai))
+                    if typ2 == "OK":
+                        self.quarantaine, typ, data = essai, typ2, data2
+                if typ == "OK":
+                    log.info("[%s] dossier « %s » créé", self.nom, self.quarantaine)
+                    try:
+                        self.imap.subscribe(q(self.quarantaine))
+                    except Exception:
+                        pass
+                else:
+                    log.error("[%s] création du dossier « %s » refusée : %s", self.nom, self.quarantaine, data)
+
+    def prefixe_personnel(self) -> str:
+        """Préfixe des dossiers personnels annoncé par le serveur (NAMESPACE), ex. « INBOX. »."""
+        if "NAMESPACE" not in self.imap.capabilities:
+            return ""
+        try:
+            typ, data = self.imap.namespace()
+        except Exception:
+            return ""
+        texte = (data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else str(data and data[0]))
+        m = re.match(r'^\s*\(\("([^"]*)"', texte) if typ == "OK" else None
+        prefixe = m.group(1) if m else ""
+        return prefixe if prefixe.upper().startswith("INBOX") else ""
+
+    def dossiers_avec_delimiteur(self) -> list[tuple[str, str, str]]:
+        typ, data = self.imap.list()
+        res = []
+        for ligne in data or []:
+            s = ligne.decode("utf-8", "replace") if isinstance(ligne, bytes) else str(ligne or "")
+            m = LIST_RE.match(s)
+            if m:
+                nom = m.group("nom").strip().strip('"')
+                res.append((m.group("flags").lower(), nom, m.group("delim").strip('"') if m.group("delim") != "NIL" else ""))
+        return res
 
     # ---------- primitives IMAP
     def selectionner(self, dossier, lecture_seule=False) -> int | None:

@@ -34,6 +34,8 @@ class FauxServeur:
         self.idle = True              # le serveur annonce-t-il IDLE ?
         self.lignes_idle = []         # ce que le serveur enverra pendant IDLE
         self.commandes = []
+        self.prefixe = ""             # ex. « INBOX. » : le serveur refuse les dossiers hors de ce préfixe
+        self.annonce_namespace = False
 
     def ajouter(self, dossier, brut, date=None):
         uid = self.prochain
@@ -59,7 +61,12 @@ class FauxIMAP:
     def login(self, u, p): return "OK", [b"ok"]
     def logout(self): return "BYE", [b""]
     def capability(self):
-        return "OK", [b"IMAP4rev1 MOVE UIDPLUS" + (b" IDLE" if self.s.idle else b"")]
+        return "OK", [b"IMAP4rev1 MOVE UIDPLUS" + (b" IDLE" if self.s.idle else b"")
+                      + (b" NAMESPACE" if self.s.annonce_namespace else b"")]
+
+    def namespace(self):
+        p = self.s.prefixe
+        return "OK", [f'(("{p}" "{p[-1:] or "/"}")) NIL NIL'.encode()]
 
     # --- ce qu'utilise IDLE
     sock = mock.Mock()
@@ -83,6 +90,8 @@ class FauxIMAP:
         return "OK", lignes
 
     def create(self, n):
+        if self.s.prefixe and not self._nom(n).startswith(self.s.prefixe):
+            return "NO", [b"Client tried to access nonexistent namespace."]
         self.s.dossiers.setdefault(self._nom(n), [])
         return "OK", [b""]
 
@@ -232,6 +241,22 @@ class TestFiltre(AvecFauxServeur):
         self.cycle()
         self.assertEqual(s.sujets("Corbeille"), ["Re: Devis", "Vieux"])
         self.assertEqual(s.sujets("En attente"), ["-50%"])
+
+    def test_dossiers_sous_inbox(self):
+        for prefixe, annonce in (("INBOX.", True), ("INBOX/", False)):
+            with self.subTest(prefixe=prefixe, namespace=annonce):
+                s = self.serveur = FauxServeur()
+                s.prefixe, s.annonce_namespace = prefixe, annonce
+                c = self.cycle()
+                attendu = prefixe + "En attente"
+                self.assertEqual(c.quarantaine, attendu)
+                self.assertIn(attendu, s.dossiers)
+                s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Devis"))
+                self.cycle()
+                self.assertEqual(s.sujets(attendu), ["Devis"], "le dossier existant est retrouvé")
+                self.base.db.execute("DELETE FROM defis")
+                self.base.db.execute("DELETE FROM etat")
+                self.base.db.commit()
 
     def test_usurpation_de_mon_adresse(self):
         s = self.serveur
