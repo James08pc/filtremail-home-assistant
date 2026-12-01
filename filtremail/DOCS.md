@@ -33,6 +33,7 @@ Au premier lancement, les mails déjà présents ne sont pas touchés.
 | `liste_blanche_domaines` | Domaines toujours acceptés (sous-domaines compris), ex. `mabanque.fr`. |
 | `liste_blanche_adresses` | Adresses toujours acceptées. |
 | `liste_noire` | Adresses ou domaines toujours isolés, sans défi. |
+| `url_publique` | Adresse publique de la page de validation, ex. `https://mondomaine.duckdns.org/filtremail`. Vide : défi par mot uniquement. Voir « Page de validation ». |
 | `retirer_de_la_liste_blanche` | Adresses (ou domaines, ex. `gmail.com`) à retirer de la liste blanche apprise. Le retrait est fait une fois au redémarrage ; l'adresse peut ensuite être revalidée normalement (défi, nouvel envoi). |
 | `comptes[].alias` | Vos autres adresses qui arrivent dans la même boîte, séparées par des virgules. |
 
@@ -41,3 +42,29 @@ Les serveurs IONOS sont `imap.ionos.fr` (993) et `smtp.ionos.fr` (465). L'identi
 Au démarrage, le **Journal** affiche toute la liste blanche avec l'origine de chaque entrée.
 
 La liste blanche apprise (réponses aux défis, mails envoyés, approbations manuelles) est enregistrée dans `/data/filtre_mail.db`. Elle est incluse dans les sauvegardes de Home Assistant.
+
+## Page de validation
+
+Avec `url_publique`, le défi contient un lien unique. La page demande de recopier des
+chiffres affichés dans une image, générée par l'app elle-même. Une simple visite du lien
+ne valide rien : les antivirus et les messageries qui ouvrent les liens tout seuls ne
+peuvent pas valider à la place de l'expéditeur. La réponse par mot reste toujours possible.
+
+L'app écoute sur le port interne `8099`, sans port ouvert sur l'hôte. Pour la rendre
+accessible depuis Internet avec l'app **NGINX Home Assistant SSL proxy** :
+
+1. Dans la configuration de NGINX, activez `customize` (`active: true`,
+   `default: nginx_proxy_default*.conf`).
+2. Créez le fichier `/share/nginx_proxy_default_filtremail.conf` :
+
+   ```nginx
+   location /filtremail/ {
+       proxy_pass http://4b151065-filtremail:8099/;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       limit_except GET HEAD POST { deny all; }
+       client_max_body_size 8k;
+   }
+   ```
+
+3. Redémarrez NGINX, puis mettez `url_publique` à `https://votre-domaine/filtremail`.

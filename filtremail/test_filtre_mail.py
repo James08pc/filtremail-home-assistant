@@ -288,6 +288,99 @@ class TestRetraits(AvecFauxServeur):
         self.assertTrue(self.base.est_autorise("ami@x.fr"))
 
 
+class TestPageWeb(AvecFauxServeur):
+    def setUp(self):
+        super().setUp()
+        import validation_web
+        self.vw = validation_web
+        self.base.db.close()
+        self.base = fm.Base(Path(self.tmp.name) / "filtre_mail.db")   # la base de la page web
+        self.cfg["url_publique"] = "https://exemple.duckdns.org/filtremail/"
+        self.serveur_web = fm.demarrer_page_validation(self.cfg, Path(self.tmp.name), {MOI}, port=0)
+        self.racine = f"http://127.0.0.1:{self.serveur_web.server_address[1]}"
+        self.patchs_web = [mock.patch.object(validation_web, "nouveau_code", lambda longueur=5: "12345")]
+        for p in self.patchs_web:
+            p.start()
+        # Un inconnu écrit : son mail part en attente et il reçoit un défi avec lien
+        self.cycle()
+        self.serveur.ajouter("INBOX", fabriquer("Inconnu <inconnu@ailleurs.fr>", "Devis"))
+        self.cycle()
+        texte = self.serveur.envoyes_smtp[0].get_content()
+        m = re.search(r"https://exemple\.duckdns\.org/filtremail/v/([A-Za-z0-9_-]+)", texte)
+        self.assertIsNotNone(m, texte)
+        self.assertIn(fm.mot_espace(self.base.defi("inconnu@ailleurs.fr")[0]), texte, "le mot reste en secours")
+        self.jeton = m.group(1)
+
+    def tearDown(self):
+        self.serveur_web.shutdown()
+        self.serveur_web.server_close()
+        for p in self.patchs_web:
+            p.stop()
+        super().tearDown()
+
+    def requete(self, chemin, champs=None):
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        donnees = urllib.parse.urlencode(champs).encode() if champs is not None else None
+        try:
+            with urllib.request.urlopen(self.racine + chemin, data=donnees, timeout=10) as r:
+                return r.status, r.read().decode(), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(), dict(e.headers)
+
+    def formulaire(self):
+        statut, corps, entetes = self.requete(f"/v/{self.jeton}")
+        self.assertEqual(statut, 200)
+        self.assertIn("default-src 'none'", entetes["Content-Security-Policy"])
+        t = re.search(r'name="t" value="(\d+)"', corps).group(1)
+        s = re.search(r'name="s" value="([0-9a-f]+)"', corps).group(1)
+        return corps, t, s
+
+    def test_visite_seule_ne_valide_pas(self):
+        corps, _, _ = self.formulaire()          # ce que fait un antivirus qui ouvre le lien
+        self.requete(f"/v/{self.jeton}")
+        self.assertIn(MOI, corps)
+        self.assertIn("data:image/png;base64,", corps)
+        self.assertFalse(self.base.est_autorise("inconnu@ailleurs.fr"))
+
+    def test_mauvais_code_robot_et_piege(self):
+        _, t, s = self.formulaire()
+        vieux = str(int(t) - 10)
+        _, corps, _ = self.requete(f"/v/{self.jeton}", {"code": "99999", "t": vieux, "s": s})
+        self.assertIn("ne correspondent pas", corps)
+        _, corps, _ = self.requete(f"/v/{self.jeton}", {"code": "12345", "t": t, "s": s})
+        self.assertIn("Merci de recopier", corps, "réponse instantanée = robot")
+        statut, _, _ = self.requete(f"/v/{self.jeton}", {"code": "12345", "t": t, "s": s, "site": "x"})
+        self.assertEqual(statut, 400)
+        self.assertFalse(self.base.est_autorise("inconnu@ailleurs.fr"))
+
+    def test_bonne_reponse(self):
+        _, t, s = self.formulaire()
+        with mock.patch.object(self.vw, "DELAI_MINIMUM", 0):
+            statut, corps, _ = self.requete(f"/v/{self.jeton}", {"code": " 123 45 ", "t": t, "s": s})
+        self.assertEqual(statut, 200, corps)
+        self.assertIn("Adresse validée", corps)
+        self.assertEqual(self.base.pourquoi_autorise("inconnu@ailleurs.fr")[1], "lien")
+        self.assertIn("Devis", self.serveur.sujets("INBOX"), "son mail est remis")
+        self.assertEqual(self.serveur.sujets("En attente"), [])
+        statut, corps, _ = self.requete(f"/v/{self.jeton}")
+        self.assertEqual(statut, 404, "lien à usage unique")
+        self.assertIn("plus valable", corps)
+
+    def test_liens_inconnus_et_sante(self):
+        self.assertEqual(self.requete("/v/inexistant-mais-assez-long")[0], 404)
+        self.assertEqual(self.requete("/")[0], 404)
+        self.assertEqual(self.requete("/sante")[:2], (200, "ok"))
+
+    def test_image_png_valide(self):
+        img = self.vw.image_captcha("40721")
+        self.assertTrue(img.startswith(b"\x89PNG\r\n\x1a\n"))
+        largeur, hauteur = __import__("struct").unpack(">II", img[16:24])
+        idat = img[img.index(b"IDAT") + 4: img.index(b"IEND") - 8]
+        self.assertEqual(len(__import__("zlib").decompress(idat)), hauteur * (1 + largeur * 3))
+
+
 class TestIdle(AvecFauxServeur):
     def test_nouveau_mail_signale(self):
         c = self.cycle()   # premier passage : mémorise le dernier mail traité
@@ -328,7 +421,9 @@ class TestIdle(AvecFauxServeur):
 
 class TestOutils(unittest.TestCase):
     def test_modele_ne_contient_aucun_mot(self):
-        texte = fm.normaliser(fm.MODELE_DEFI.format(adresse_compte=MOI, mot_espace="X Y", jours=14))
+        texte = fm.normaliser(fm.MODELE_DEFI.format(adresse_compte=MOI, mot_espace="X Y", jours=14) +
+                              fm.MODELE_DEFI_LIEN.format(adresse_compte=MOI, mot_espace="X Y", jours=14,
+                                                         lien="https://a.duckdns.org/filtremail/v/" + "0f" * 16))
         for mot in fm.MOTS:
             self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
 

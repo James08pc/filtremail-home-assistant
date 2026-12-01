@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0
+
+- Page web de validation : le défi contient un lien vers une page où l'expéditeur recopie
+  des chiffres (captcha fait maison, sans Google ni Cloudflare). Option `url_publique`.
+  La réponse par mot reste possible. Une simple visite du lien ne valide rien.
+
 ## 1.3.0
 
 - La réponse au défi part à la corbeille quand elle ne contient que le mot (et des formules

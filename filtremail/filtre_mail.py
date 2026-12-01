@@ -28,6 +28,7 @@ import json
 import logging
 import random
 import re
+import secrets
 import smtplib
 import sqlite3
 import ssl
@@ -41,7 +42,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -71,6 +72,29 @@ Sans réponse, votre message sera supprimé dans {jours} jours.
 Message automatique.
 """
 
+MODELE_DEFI_LIEN = """Bonjour,
+
+Vous avez écrit à {adresse_compte}.
+Pour bloquer la publicité, cette adresse ne reçoit que les messages
+des expéditeurs déjà connus.
+
+Pour que votre message soit remis, ouvrez ce lien et recopiez
+les chiffres affichés :
+
+    {lien}
+
+Vous pouvez aussi répondre à ce mail en écrivant simplement le mot
+ci-dessous, en minuscules et sans les espaces :
+
+        {mot_espace}
+
+Vous n'aurez à le faire qu'une seule fois.
+Sans validation, votre message sera supprimé dans {jours} jours.
+
+--
+Message automatique.
+"""
+
 DEFAUTS = {
     "intervalle_secondes": 120,
     "jours_conservation": 14,
@@ -83,10 +107,12 @@ DEFAUTS = {
     "simulation": False,
     "idle": True,
     "retirer_de_la_liste_blanche": [],
+    "url_publique": "",       # ex. https://mondomaine.duckdns.org/filtremail : active le lien de validation
+    "port_web": 8099,
 }
 
 ORIGINES = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
-            "défi": "a répondu au défi", "manuel": "approuvé à la main"}
+            "défi": "a répondu au défi", "lien": "a validé par le lien", "manuel": "approuvé à la main"}
 
 # --------------------------------------------------------------------------------------
 # Outils texte
@@ -284,6 +310,9 @@ class Base:
             CREATE TABLE IF NOT EXISTS etat (
                 compte TEXT, cle TEXT, valeur TEXT, PRIMARY KEY (compte, cle));
         """)
+        colonnes = [r[1] for r in self.db.execute("PRAGMA table_info(defis)")]
+        if "jeton" not in colonnes:   # version 1.4 : lien de validation
+            self.db.execute("ALTER TABLE defis ADD COLUMN jeton TEXT")
         self.db.commit()
 
     # -- état (dernier UID traité, etc.)
@@ -343,12 +372,24 @@ class Base:
         return self.db.execute("SELECT mot, envoye_le, nb_envois FROM defis WHERE adresse=?",
                                (adresse,)).fetchone()
 
-    def noter_defi(self, adresse, mot, compte):
+    def jeton_du_defi(self, adresse) -> str:
+        """Jeton du lien de validation : réutilisé si un défi est déjà en cours."""
+        r = self.db.execute("SELECT jeton FROM defis WHERE adresse=?", (adresse,)).fetchone()
+        # Hexadécimal : le lien cité dans une réponse ne peut pas contenir par hasard un des mots du défi
+        return r[0] if r and r[0] else secrets.token_hex(16)
+
+    def noter_defi(self, adresse, mot, compte, jeton=None):
         ancien = self.defi(adresse)
         nb = (ancien[2] if ancien else 0) + 1
-        self.db.execute("INSERT OR REPLACE INTO defis VALUES (?,?,?,?,?)",
-                        (adresse, mot, compte, maintenant(), nb))
+        self.db.execute("INSERT OR REPLACE INTO defis (adresse, mot, compte, envoye_le, nb_envois, jeton) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (adresse, mot, compte, maintenant(), nb, jeton or self.jeton_du_defi(adresse)))
         self.db.commit()
+
+    def defi_par_jeton(self, jeton):
+        """(adresse, compte, envoye_le) du défi correspondant au lien, ou None."""
+        return self.db.execute("SELECT adresse, compte, envoye_le FROM defis WHERE jeton=?",
+                               (jeton,)).fetchone()
 
     def supprimer_defi(self, adresse):
         self.db.execute("DELETE FROM defis WHERE adresse=?", (adresse,))
@@ -731,11 +772,17 @@ class Compte:
         m["Auto-Submitted"] = "auto-replied"
         m["X-Auto-Response-Suppress"] = "All"
         m["X-FiltreMail"] = "defi"
-        m.set_content(MODELE_DEFI.format(adresse_compte=self.adresse, mot_espace=mot_espace(mot),
-                                         jours=self.glob["jours_conservation"]))
+        jeton = self.base.jeton_du_defi(adresse)
+        url = (self.glob.get("url_publique") or "").strip().rstrip("/")
+        valeurs = dict(adresse_compte=self.adresse, mot_espace=mot_espace(mot),
+                       jours=self.glob["jours_conservation"])
+        if url:
+            m.set_content(MODELE_DEFI_LIEN.format(lien=f"{url}/v/{jeton}", **valeurs))
+        else:
+            m.set_content(MODELE_DEFI.format(**valeurs))
         if self.simulation:
             log.info("[%s] (simulation) défi « %s » qui serait envoyé à %s", self.nom, mot, adresse)
-            self.base.noter_defi(adresse, mot, self.nom)   # base en mémoire : comme en réel, un seul défi
+            self.base.noter_defi(adresse, mot, self.nom, jeton)   # base en mémoire : un seul défi, comme en réel
             return
         ctx = ssl.create_default_context()
         serveur = self.cfg.get("smtp_serveur", "smtp.ionos.fr")
@@ -748,8 +795,8 @@ class Compte:
         with smtp:
             smtp.login(self.cfg.get("identifiant", self.adresse), self.cfg["mot_de_passe"])
             smtp.send_message(m, from_addr=self.adresse, to_addrs=[adresse])
-        self.base.noter_defi(adresse, mot, self.nom)
-        log.info("[%s] DÉFI ENVOYÉ  %s (mot : %s)", self.nom, adresse, mot)
+        self.base.noter_defi(adresse, mot, self.nom, jeton)
+        log.info("[%s] DÉFI ENVOYÉ  %s (mot : %s%s)", self.nom, adresse, mot, ", avec lien" if url else "")
 
     def liberer(self, adresse: str):
         """Ramène dans la boîte de réception les mails en attente de cet expéditeur."""
@@ -929,6 +976,11 @@ def main(argv=None):
     log.info("FiltreMail %s démarré (%d compte(s), %s%s)", VERSION, len(comptes),
              "réception instantanée IDLE" if cfg["idle"] else f"vérification toutes les {cfg['intervalle_secondes']} s",
              ", SIMULATION" if cfg["simulation"] else "")
+    if cfg["url_publique"] and not a.une_fois:
+        if cfg["simulation"]:
+            log.info("page de validation non démarrée en simulation (les défis contiendront quand même le lien)")
+        else:
+            demarrer_page_validation(cfg, donnees, mes_adresses)
     fils = [threading.Thread(target=boucle_compte, name=c["adresse"], daemon=True,
                              args=(c, cfg, donnees / "filtre_mail.db", mes_adresses, a.une_fois))
             for c in cfg["comptes"]]
@@ -940,6 +992,38 @@ def main(argv=None):
                 f.join(1)
     except KeyboardInterrupt:
         log.info("arrêt demandé")
+
+
+def demarrer_page_validation(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None):
+    """Démarre la page web de validation (lien envoyé dans les défis)."""
+    import validation_web
+    chemin_db = donnees / "filtre_mail.db"
+    par_nom = {(c.get("nom") or c["adresse"].lower()): c for c in cfg["comptes"]}
+
+    def valider(adresse: str, nom_compte: str):
+        base = Base(chemin_db)
+        try:
+            base.autoriser(adresse, "lien")
+            base.supprimer_defi(adresse)
+            log.info("[%s] VALIDÉ  %s par le lien", nom_compte, adresse)
+            cfg_compte = par_nom.get(nom_compte)
+            if cfg_compte:   # ses mails en attente reviennent dans la boîte de réception
+                c = Compte(cfg_compte, cfg, base, mes_adresses)
+                try:
+                    c.connecter()
+                    c.liberer(adresse)
+                except Exception as e:
+                    log.error("[%s] remise des mails de %s impossible : %s", nom_compte, adresse, e)
+                finally:
+                    c.fermer()
+        finally:
+            base.db.close()
+
+    validation = validation_web.Validation(
+        donnees, lambda: Base(chemin_db),
+        lambda nom: (par_nom.get(nom) or {}).get("adresse"),
+        valider, int(cfg["jours_conservation"]) or 30)
+    return validation_web.demarrer(validation, cfg["port_web"] if port is None else port)
 
 
 def boucle_compte(cfg_compte: dict, cfg: dict, chemin_db: Path, mes_adresses: set[str], une_fois: bool):
