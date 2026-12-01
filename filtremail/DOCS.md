@@ -4,7 +4,7 @@ L'app trie vos mails : les expéditeurs connus arrivent dans la boîte de récep
 
 - **Expéditeur connu** : le mail reste dans la boîte de réception.
 - **Expéditeur inconnu** : le mail va dans le dossier **« En attente »**. L'expéditeur reçoit un mail lui demandant de répondre avec un mot (ex. `marron`).
-- **Bonne réponse** : l'expéditeur est validé définitivement et ses mails reviennent dans la boîte de réception.
+- **Bonne réponse** : l'expéditeur est validé définitivement et ses mails reviennent dans la boîte de réception. Si sa réponse ne contient que le mot, elle part à la corbeille.
 - **Newsletters, pub, `noreply`, spam signalé par IONOS** : le mail va directement « En attente », **sans défi**.
 - **Sans réponse** : le mail part à la corbeille au bout de `jours_conservation` jours.
 

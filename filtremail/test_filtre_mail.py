@@ -213,6 +213,8 @@ class TestFiltre(AvecFauxServeur):
         self.assertTrue(self.base.est_autorise("inconnu@ailleurs.fr"))
         self.assertIn("Devis", s.sujets("INBOX"))
         self.assertIn("RE: Devis", s.sujets("INBOX"))
+        self.assertNotIn("Re: Devis", s.sujets("INBOX"), "la réponse « mot seul » ne reste pas dans la boîte")
+        self.assertEqual(s.sujets("Corbeille"), ["Re: Devis"])
         self.assertEqual(sorted(s.sujets("En attente")), ["-50%", "Alerte"])
 
         # Approbation manuelle : on remet « Alerte » dans la boîte de réception
@@ -228,7 +230,7 @@ class TestFiltre(AvecFauxServeur):
         # Expiration : un mail vieux de 20 jours part à la corbeille
         s.ajouter("En attente", fabriquer("vieux@spam.ru", "Vieux"), datetime.now() - timedelta(days=20))
         self.cycle()
-        self.assertEqual(s.sujets("Corbeille"), ["Vieux"])
+        self.assertEqual(s.sujets("Corbeille"), ["Re: Devis", "Vieux"])
         self.assertEqual(s.sujets("En attente"), ["-50%"])
 
     def test_usurpation_de_mon_adresse(self):
@@ -335,6 +337,22 @@ class TestOutils(unittest.TestCase):
         self.assertTrue(fm.contient_mot(m, "zebre"))
         m = email.message_from_bytes(fabriquer("a@b.fr", "Re: x", "> zebre\nmerci"))
         self.assertFalse(fm.contient_mot(m, "zebre"))
+
+    def test_reponse_sans_contenu(self):
+        def rep(corps):
+            return fm.reponse_sans_contenu(email.message_from_bytes(fabriquer("a@b.fr", "Re: x", corps)), "lavande")
+        defi = fm.MODELE_DEFI.format(adresse_compte=MOI, mot_espace="L A V A N D E", jours=14)
+        # Gmail (en-tête de citation coupé sur deux lignes)
+        self.assertTrue(rep("lavande\n\nLe lun. 1 déc. 2026 à 12:06, Direction <\n"
+                            "direction@x.fr> a écrit :\n\n> " + defi.replace("\n", "\n> ")))
+        # Outlook (citation sans « > », avec signature)
+        self.assertTrue(rep("Lavande\n\nCordialement\nJean Dupont\n\n________________________________\n"
+                            "De : Direction <direction@x.fr>\nEnvoyé : lundi\n\n" + defi))
+        self.assertTrue(rep("Bonjour, voici le mot : LAVANDE. Merci !\n\nEnvoyé de mon iPhone"))
+        # Vrais messages : on garde
+        self.assertFalse(rep("Bonjour, lavande. Je vous envoie le devis pour le chantier de Sedan, rappelez-moi."))
+        self.assertFalse(rep("lavande\nDe plus, pouvez-vous me rappeler demain pour le devis ?"))
+        self.assertFalse(rep("lavande\nLe chantier de 2026 commence lundi, rappelez-moi vite svp"))
 
     def test_utf7(self):
         for nom in ["Éléments envoyés", "En attente", "A&B", "Corbeille"]:

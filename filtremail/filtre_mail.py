@@ -41,7 +41,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -149,6 +149,39 @@ def contient_mot(msg: Message, mot: str) -> bool:
     du défi dans la réponse ne suffit donc pas à valider."""
     texte = normaliser(texte_du_message(msg) + " " + decoder_entete(msg.get("Subject")))
     return re.search(rf"\b{re.escape(mot)}\b", texte) is not None
+
+
+# Début de la partie citée ou de la signature dans une réponse (Gmail, Outlook, Apple, Thunderbird...)
+DEBUT_CITATION = re.compile(
+    r"^\s*(?:"
+    r"-{2,}\s*(?:original|message d.origine|mail d.origine|forwarded)"
+    r"|_{5,}"                                                  # séparateur Outlook
+    r"|(?:de|from|envoy[ée]|sent|[àa]|to|objet|subject)\s*:\s"  # en-têtes Outlook « De : ... »
+    r"|--\s*$"                                                 # signature
+    r"|(?:envoy[ée]|sent)\s+(?:de|depuis|from)\s+(?:mon|my)\s"  # « Envoyé de mon iPhone »
+    r"|vous avez [ée]crit [àa]\s"                              # le défi cité sans « > »
+    r")", re.IGNORECASE)
+# « Le lun. 1 déc. 2026 à 12:06, X <x@y> a écrit : » (Gmail coupe parfois sur 2 ou 3 lignes)
+LIGNE_DATE = re.compile(r"^\s*(?:le|on)\s.*\b(?:19|20)\d\d\b", re.IGNORECASE)
+A_ECRIT = re.compile(r"(?:a\s+)?[ée]crit\s*:|wrote\s*:", re.IGNORECASE)
+
+MOTS_DE_POLITESSE = set("bonjour bonsoir salut merci cordialement bien a vous voici le mot c est ok "
+                        "bonne journee soiree hello thanks regards".split())
+
+
+def reponse_sans_contenu(msg: Message, mot: str) -> bool:
+    """La réponse au défi ne contient-elle que le mot (et des formules de politesse) ?
+    Si oui, elle n'a pas d'intérêt et peut partir à la corbeille."""
+    lignes = texte_du_message(msg).splitlines()
+    propre = []
+    for i, ligne in enumerate(lignes):
+        if DEBUT_CITATION.match(ligne):
+            break
+        if LIGNE_DATE.match(ligne) and A_ECRIT.search(" ".join(lignes[i:i + 3])):
+            break
+        propre.append(ligne)
+    mots = [m for m in normaliser("\n".join(propre)).split() if m != mot and m not in MOTS_DE_POLITESSE]
+    return len(mots) <= 3
 
 
 def raison_sans_defi(msg: Message, adresse: str) -> str | None:
@@ -598,7 +631,7 @@ class Compte:
                 log.info("[%s] premier passage : les mails déjà présents ne sont pas filtrés", self.nom)
                 return
         dernier = int(self.base.lire(self.nom, "inbox_dernier_uid", 0))
-        a_isoler, a_liberer = [], set()
+        a_isoler, a_jeter, a_liberer = [], [], set()
         uids = self.uids_apres(dernier)
         for uid in uids:
             try:
@@ -608,9 +641,15 @@ class Compte:
                 action = ("garder", None)
             if action[0] == "isoler":
                 a_isoler.append(uid)
-            elif action[0] == "liberer":
+            elif action[0] in ("liberer", "liberer_et_jeter"):
                 a_liberer.add(action[1])
+                if action[0] == "liberer_et_jeter":
+                    a_jeter.append(uid)
         self.deplacer(a_isoler, self.quarantaine)
+        if a_jeter and self.dossier_corbeille:
+            # La réponse au défi ne contient que le mot : inutile de l'encombrer dans la boîte.
+            self.deplacer(a_jeter, self.dossier_corbeille)
+            log.info("[%s] %d réponse(s) au défi mise(s) à la corbeille", self.nom, len(a_jeter))
         if uids:
             self.base.ecrire(self.nom, "inbox_dernier_uid", uids[-1])
         for adresse in a_liberer:
@@ -659,6 +698,8 @@ class Compte:
                 self.base.autoriser(adresse, "défi")
                 self.base.supprimer_defi(adresse)
                 log.info("[%s] VALIDÉ  %s a renvoyé le bon mot", self.nom, adresse)
+                if reponse_sans_contenu(complet, defi[0]):
+                    return ("liberer_et_jeter", adresse)
                 return ("liberer", adresse)
 
         self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)

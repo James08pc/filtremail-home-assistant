@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+
+- La réponse au défi part à la corbeille quand elle ne contient que le mot (et des formules
+  de politesse ou une signature). Une réponse avec un vrai message reste dans la boîte.
+
 ## 1.2.0
 
 - Option `retirer_de_la_liste_blanche` : adresses ou domaines à retirer de la liste blanche apprise.
