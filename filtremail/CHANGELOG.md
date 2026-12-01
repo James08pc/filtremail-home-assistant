@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+- Réception instantanée (IMAP IDLE) : le serveur prévient l'app dès qu'un mail arrive,
+  le tri se fait en 1 à 2 secondes. Option `idle` (activée par défaut).
+- Une connexion indépendante par boîte : une boîte en panne ne retarde plus les autres.
+- Après une erreur (mot de passe, serveur injoignable), nouvel essai espacé jusqu'à 15 min.
+
 ## 1.0.0
 
 - Première version : filtre challenge-réponse IMAP/SMTP, liste blanche automatique

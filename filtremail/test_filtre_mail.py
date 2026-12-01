@@ -31,6 +31,9 @@ class FauxServeur:
         self.flags = {"Gesendete Objekte": "\\Sent", "Corbeille": "\\Trash"}
         self.prochain = 1
         self.envoyes_smtp = []
+        self.idle = True              # le serveur annonce-t-il IDLE ?
+        self.lignes_idle = []         # ce que le serveur enverra pendant IDLE
+        self.commandes = []
 
     def ajouter(self, dossier, brut, date=None):
         uid = self.prochain
@@ -55,7 +58,22 @@ class FauxIMAP:
 
     def login(self, u, p): return "OK", [b"ok"]
     def logout(self): return "BYE", [b""]
-    def capability(self): return "OK", [b"IMAP4rev1 MOVE UIDPLUS"]
+    def capability(self):
+        return "OK", [b"IMAP4rev1 MOVE UIDPLUS" + (b" IDLE" if self.s.idle else b"")]
+
+    # --- ce qu'utilise IDLE
+    sock = mock.Mock()
+    def _new_tag(self): return b"T1"
+    def send(self, data): self.s.commandes.append(data)
+    def shutdown(self): pass
+
+    def readline(self):
+        if self.s.commandes and self.s.commandes[-1].endswith(b"IDLE\r\n") and b"+" not in self.s.commandes:
+            self.s.commandes.append(b"+")
+            return b"+ idling\r\n"
+        if not self.s.lignes_idle:
+            raise TimeoutError()
+        return self.s.lignes_idle.pop(0)
 
     def list(self):
         lignes = []
@@ -127,7 +145,7 @@ class FauxSMTP:
     def send_message(self, m, from_addr=None, to_addrs=None): self.s.envoyes_smtp.append(m)
 
 
-class TestFiltre(unittest.TestCase):
+class AvecFauxServeur(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.serveur = FauxServeur()
@@ -152,6 +170,8 @@ class TestFiltre(unittest.TestCase):
         c.cycle()
         return c
 
+
+class TestFiltre(AvecFauxServeur):
     def test_scenario_complet(self):
         s = self.serveur
         s.ajouter("INBOX", fabriquer("ancien@pub.com", "Mail déjà là"))
@@ -225,6 +245,44 @@ class TestFiltre(unittest.TestCase):
         self.assertEqual(s.sujets("INBOX"), ["Devis"])
         self.assertNotIn("En attente", s.dossiers)
         self.assertEqual(s.envoyes_smtp, [])
+
+
+class TestIdle(AvecFauxServeur):
+    def test_nouveau_mail_signale(self):
+        c = self.cycle()   # premier passage : mémorise le dernier mail traité
+        self.serveur.lignes_idle = [b"* 3 EXISTS\r\n"]
+        self.assertTrue(c.attendre_nouveaux(60))
+        self.assertIn(b"T1 IDLE\r\n", self.serveur.commandes)
+
+    def test_delai_ecoule(self):
+        c = self.cycle()
+        self.assertFalse(c.attendre_nouveaux(60))
+        self.assertIn(b"T1 IDLE\r\n", self.serveur.commandes)
+
+    def test_mail_arrive_avant_idle(self):
+        c = self.cycle()
+        self.serveur.ajouter("INBOX", fabriquer("x@y.fr"))
+        self.assertTrue(c.attendre_nouveaux(60))
+        self.assertEqual(self.serveur.commandes, [], "pas besoin d'IDLE : le mail est déjà là")
+
+    def test_connexion_coupee(self):
+        c = self.cycle()
+        self.serveur.lignes_idle = [b"* BYE au revoir\r\n"]
+        with self.assertRaises(ConnectionError):
+            c.attendre_nouveaux(60)
+
+    def test_serveur_sans_idle(self):
+        c = self.cycle()
+        self.serveur.idle = False
+        with mock.patch.object(fm.time, "sleep") as dodo:
+            self.assertFalse(c.attendre_nouveaux(60))
+        dodo.assert_called_once_with(60.0)
+
+    def test_boucle_d_une_boite(self):
+        self.serveur.ajouter("INBOX", fabriquer("ancien@pub.com", "Déjà là"))
+        fm.boucle_compte(self.cfg["comptes"][0], self.cfg, Path(self.tmp.name) / "t.db", {MOI}, True)
+        self.assertEqual(self.base.lire(MOI, "inbox_dernier_uid"), "1")
+        self.assertIn("En attente", self.serveur.dossiers)
 
 
 class TestOutils(unittest.TestCase):

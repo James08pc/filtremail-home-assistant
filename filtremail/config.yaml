@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.0.0"
+version: "1.1.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -12,7 +12,8 @@ startup: application
 boot: auto
 options:
   simulation: true
-  intervalle_secondes: 120
+  idle: true
+  intervalle_secondes: 300
   jours_conservation: 14
   jours_avant_renvoi_defi: 3
   max_defis_par_heure: 20
@@ -36,6 +37,7 @@ options:
       alias: ""
 schema:
   simulation: bool
+  idle: bool
   intervalle_secondes: int(30,3600)
   jours_conservation: int(0,365)
   jours_avant_renvoi_defi: int(1,30)

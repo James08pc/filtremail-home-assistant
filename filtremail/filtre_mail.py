@@ -32,6 +32,7 @@ import smtplib
 import sqlite3
 import ssl
 import sys
+import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -80,6 +81,7 @@ DEFAUTS = {
     "liste_blanche_adresses": [],
     "liste_noire": [],
     "simulation": False,
+    "idle": True,
 }
 
 # --------------------------------------------------------------------------------------
@@ -226,8 +228,14 @@ LIST_RE = re.compile(r'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<nom>.+)$'
 # --------------------------------------------------------------------------------------
 
 class Base:
-    def __init__(self, chemin: Path):
-        self.db = sqlite3.connect(str(chemin))
+    def __init__(self, chemin: Path, copie_memoire: bool = False):
+        self.db = sqlite3.connect(str(chemin), timeout=30)
+        if copie_memoire:
+            # Simulation : copie en mémoire, la vraie base n'est jamais modifiée.
+            memoire = sqlite3.connect(":memory:")
+            self.db.backup(memoire)
+            self.db.close()
+            self.db = memoire
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS liste_blanche (
                 valeur TEXT PRIMARY KEY, source TEXT, ajoute_le TEXT);
@@ -346,20 +354,69 @@ class Compte:
         self.dossier_envoyes = cfg.get("dossier_envoyes")
         self.dossier_corbeille = cfg.get("dossier_corbeille")
         self.quarantaine_existe = False
+        self.idle_absent_signale = False
 
     # ---------- connexion
-    def connecter(self):
+    def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
         ctx = ssl.create_default_context()
-        self.imap = imaplib.IMAP4_SSL(self.cfg.get("imap_serveur", "imap.ionos.fr"),
-                                      int(self.cfg.get("imap_port", 993)), ssl_context=ctx, timeout=60)
-        self.imap.login(self.cfg.get("identifiant", self.adresse), self.cfg["mot_de_passe"])
-        try:  # les capacités (MOVE, UIDPLUS) sont souvent annoncées seulement après connexion
-            typ, dat = self.imap.capability()
+        imap = imaplib.IMAP4_SSL(self.cfg.get("imap_serveur", "imap.ionos.fr"),
+                                 int(self.cfg.get("imap_port", 993)), ssl_context=ctx, timeout=60)
+        imap.login(self.cfg.get("identifiant", self.adresse), self.cfg["mot_de_passe"])
+        try:  # les capacités (MOVE, UIDPLUS, IDLE) sont souvent annoncées seulement après connexion
+            typ, dat = imap.capability()
             if typ == "OK" and dat and dat[-1]:
-                self.imap.capabilities = tuple(dat[-1].decode().upper().split())
+                imap.capabilities = tuple(dat[-1].decode().upper().split())
         except Exception:
             pass
+        return imap
+
+    def connecter(self):
+        self.imap = self.ouvrir_imap()
         self.detecter_dossiers()
+
+    def attendre_nouveaux(self, delai: float) -> bool:
+        """Attend qu'un mail arrive dans la boîte de réception (IMAP IDLE : le serveur prévient
+        immédiatement). Renvoie True si un mail est arrivé, False si le délai est écoulé."""
+        delai = max(5.0, min(float(delai), 25 * 60))   # RFC 2177 : relancer IDLE avant 29 min
+        imap = self.ouvrir_imap()
+        try:
+            if "IDLE" not in imap.capabilities:
+                if not self.idle_absent_signale:
+                    log.warning("[%s] le serveur ne gère pas IDLE : vérification toutes les %d s",
+                                self.nom, delai)
+                    self.idle_absent_signale = True
+                time.sleep(delai)
+                return False
+            imap.select("INBOX")
+            # Un mail est-il arrivé entre la fin du traitement et maintenant ?
+            dernier = int(self.base.lire(self.nom, "inbox_dernier_uid", 0) or 0)
+            typ, data = imap.uid("SEARCH", None, f"UID {dernier + 1}:*")
+            if typ == "OK" and any(int(x) > dernier for x in (data[0] or b"").split()):
+                return True
+            tag = imap._new_tag()
+            imap.send(tag + b" IDLE\r\n")
+            ligne = imap.readline()
+            if not ligne.startswith(b"+"):
+                raise RuntimeError(f"IDLE refusé par le serveur : {ligne!r}")
+            fin = time.monotonic() + delai
+            while True:
+                reste = fin - time.monotonic()
+                if reste <= 0:
+                    return False
+                imap.sock.settimeout(reste)
+                ligne = imap.readline()
+                if not ligne or ligne.startswith(b"* BYE"):
+                    raise ConnectionError("connexion IDLE fermée par le serveur")
+                if re.match(rb"\* \d+ (EXISTS|RECENT)", ligne):
+                    log.debug("[%s] IDLE : nouveau mail signalé", self.nom)
+                    return True
+        except TimeoutError:
+            return False
+        finally:
+            try:
+                imap.shutdown()
+            except Exception:
+                pass
 
     def fermer(self):
         if self.imap:
@@ -731,12 +788,6 @@ def main(argv=None):
     donnees.mkdir(parents=True, exist_ok=True)
     configurer_journal(donnees, a.verbeux)
     base = Base(donnees / "filtre_mail.db")
-    if cfg["simulation"] and not (a.autoriser or a.retirer or a.liste):
-        # Simulation : on travaille sur une copie en mémoire, la vraie base n'est pas modifiée.
-        memoire = sqlite3.connect(":memory:")
-        base.db.backup(memoire)
-        base.db.close()
-        base.db = memoire
 
     for v in cfg["liste_blanche_adresses"]:
         base.autoriser(v, "config")
@@ -767,7 +818,8 @@ def main(argv=None):
                 print(f"[{c.nom}] connexion OK")
                 for flags, nom in c.dossiers():
                     print(f"    {imap_utf7_decoder(nom):40} {flags}")
-                print(f"    -> envoyés : {c.dossier_envoyes} | corbeille : {c.dossier_corbeille}")
+                print(f"    -> envoyés : {c.dossier_envoyes} | corbeille : {c.dossier_corbeille}"
+                      f" | IDLE : {'oui' if 'IDLE' in c.imap.capabilities else 'non'}")
                 c.fermer()
                 ctx = ssl.create_default_context()
                 port = int(c.cfg.get("smtp_port", 465))
@@ -782,19 +834,56 @@ def main(argv=None):
                 print(f"[{c.nom}] ÉCHEC : {e}")
         return
 
-    log.info("FiltreMail %s démarré (%d compte(s)%s)", VERSION, len(comptes),
+    base.db.close()
+    log.info("FiltreMail %s démarré (%d compte(s), %s%s)", VERSION, len(comptes),
+             "réception instantanée IDLE" if cfg["idle"] else f"vérification toutes les {cfg['intervalle_secondes']} s",
              ", SIMULATION" if cfg["simulation"] else "")
+    fils = [threading.Thread(target=boucle_compte, name=c["adresse"], daemon=True,
+                             args=(c, cfg, donnees / "filtre_mail.db", mes_adresses, a.une_fois))
+            for c in cfg["comptes"]]
+    for f in fils:
+        f.start()
+    try:
+        while any(f.is_alive() for f in fils):
+            for f in fils:
+                f.join(1)
+    except KeyboardInterrupt:
+        log.info("arrêt demandé")
+
+
+def boucle_compte(cfg_compte: dict, cfg: dict, chemin_db: Path, mes_adresses: set[str], une_fois: bool):
+    """Un fil par boîte : traitement complet, puis attente du prochain mail (IDLE) ou du délai."""
+    base = Base(chemin_db, copie_memoire=bool(cfg["simulation"]))
+    try:
+        _boucle(Compte(cfg_compte, cfg, base, mes_adresses), base, cfg, une_fois)
+    finally:
+        base.db.close()
+
+
+def _boucle(c: "Compte", base: Base, cfg: dict, une_fois: bool):
+    echecs = 0
     while True:
-        for c in comptes:
-            try:
-                c.cycle()
-            except Exception as e:
-                log.error("[%s] cycle interrompu : %s", c.nom, e)
-                c.fermer()
+        try:
+            c.cycle()
+            echecs = 0
+        except Exception as e:
+            echecs += 1
+            log.error("[%s] cycle interrompu : %s", c.nom, e)
+            c.fermer()
         base.purger(int(cfg["jours_conservation"]))
-        if a.une_fois:
-            break
-        time.sleep(int(cfg["intervalle_secondes"]))
+        if une_fois:
+            return
+        if echecs:   # serveur injoignable, mauvais mot de passe... : on espace les essais
+            time.sleep(min(30 * 2 ** (echecs - 1), 900))
+            continue
+        if not cfg["idle"]:
+            time.sleep(int(cfg["intervalle_secondes"]))
+            continue
+        try:
+            c.attendre_nouveaux(int(cfg["intervalle_secondes"]))
+        except Exception as e:
+            log.warning("[%s] attente IDLE interrompue (%s), nouvel essai", c.nom, e)
+            time.sleep(15)
 
 
 if __name__ == "__main__":

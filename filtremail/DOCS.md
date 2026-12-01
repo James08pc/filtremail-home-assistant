@@ -24,7 +24,8 @@ Au premier lancement, les mails déjà présents ne sont pas touchés.
 | Option | Rôle |
 |---|---|
 | `simulation` | `true` : aucun mail déplacé ni envoyé, les décisions sont seulement affichées. |
-| `intervalle_secondes` | Fréquence de vérification. |
+| `idle` | `true` : réception instantanée, le serveur prévient l'app dès qu'un mail arrive (tri en 1 à 2 s). |
+| `intervalle_secondes` | Avec `idle` : délai maximal entre deux vérifications complètes (mails envoyés, corbeille). Sans `idle` : fréquence de vérification. |
 | `jours_conservation` | Délai avant la mise à la corbeille des mails non validés (0 = jamais). |
 | `jours_avant_renvoi_defi` | Un même expéditeur ne reçoit pas plus d'un défi pendant ce délai. |
 | `max_defis_par_heure` | Limite qui protège la réputation de votre adresse. |
