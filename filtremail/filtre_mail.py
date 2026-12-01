@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -1102,6 +1102,26 @@ def autoriser_et_liberer(cfg: dict, chemin_db: Path, mes_adresses: set[str], val
         base.db.close()
 
 
+def renvoyer_defi(cfg: dict, chemin_db: Path, mes_adresses: set[str], adresse: str) -> str | None:
+    """Renvoie tout de suite un défi à un expéditeur en attente (sans attendre
+    jours_avant_renvoi_defi). Renvoie un message d'erreur, ou None si c'est envoyé."""
+    par_nom = {(c.get("nom") or c["adresse"].lower()): c for c in cfg["comptes"]}
+    base = Base(chemin_db)
+    try:
+        r = base.db.execute("SELECT compte, sujet FROM quarantaine WHERE adresse=? "
+                            "ORDER BY recu_le DESC LIMIT 1", (adresse,)).fetchone()
+        if not r or r[0] not in par_nom:
+            return f"{adresse} n'a aucun mail en attente."
+        if base.est_autorise(adresse):
+            return f"{adresse} est déjà dans la liste blanche."
+        defi = base.defi(adresse)
+        c = Compte(par_nom[r[0]], cfg, base, mes_adresses)
+        c.envoyer_defi(EmailMessage(), adresse, r[1] or "", defi[0] if defi else random.choice(MOTS))
+        return None
+    finally:
+        base.db.close()
+
+
 def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
                         hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
     """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
@@ -1109,7 +1129,8 @@ def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: 
     chemin_db = donnees / "filtre_mail.db"
     admin = admin_web.Admin(lambda: Base(chemin_db),
                             lambda v: autoriser_et_liberer(cfg, chemin_db, mes_adresses, v, "manuel"),
-                            ORIGINES)
+                            ORIGINES,
+                            lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a))
     return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
 
 

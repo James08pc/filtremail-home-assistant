@@ -463,6 +463,20 @@ class TestAdmin(AvecFauxServeur):
         self.assertEqual(statut, 400)
         self.assertFalse(self.base.est_autorise("a@b.fr"))
 
+    def test_renvoyer_le_defi(self):
+        envoyes = len(self.serveur.envoyes_smtp)
+        mot = self.base.defi("jean@fournisseur.fr")[0]
+        statut, r, _ = self.requete("/api/renvoyer", "jean@fournisseur.fr")
+        self.assertEqual(statut, 200, r)
+        self.assertEqual(len(self.serveur.envoyes_smtp), envoyes + 1, "envoyé sans attendre 3 jours")
+        m = self.serveur.envoyes_smtp[-1]
+        self.assertEqual(m["To"], "jean@fournisseur.fr")
+        self.assertIn(fm.mot_espace(mot), m.get_body(("plain",)).get_content(), "même mot qu'avant")
+        self.assertEqual(self.base.defi("jean@fournisseur.fr")[2], 2)
+        self.assertEqual(self.requete("/api/renvoyer", "inconnu@nulle-part.fr")[0], 409)
+        self.requete("/api/autoriser", "jean@fournisseur.fr")
+        self.assertEqual(self.requete("/api/renvoyer", "jean@fournisseur.fr")[0], 409)
+
     def test_hors_ingress_refuse(self):
         racine = self.demarrer({"172.30.32.2"})
         self.assertEqual(self.requete("/", racine=racine)[0], 403)

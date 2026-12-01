@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.0
+
+- Page d'administration, onglet « En attente » : bouton « Renvoyer le défi » qui envoie tout de suite un nouveau mail de confirmation (même mot, même lien), sans attendre `jours_avant_renvoi_defi`.
+
 ## 1.6.0
 
 - Page d'administration dans la barre latérale de Home Assistant (Ingress) : liste blanche (recherche, ajout, retrait) et expéditeurs en attente à autoriser en un clic, avec remise immédiate de leurs mails.

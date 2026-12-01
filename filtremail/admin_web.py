@@ -46,10 +46,21 @@ class Admin:
     """Logique de la page, indépendante du serveur HTTP (testable directement)."""
 
     def __init__(self, ouvrir_base: Callable, autoriser_et_liberer: Callable[[str], int],
-                 origines: dict[str, str]):
+                 origines: dict[str, str], renvoyer_defi: Callable[[str], str | None] | None = None):
         self.ouvrir_base = ouvrir_base                    # () -> Base
         self.autoriser_et_liberer = autoriser_et_liberer  # (valeur) -> nb de mails remis
         self.origines = origines
+        self.renvoyer_defi = renvoyer_defi                # (adresse) -> erreur ou None
+
+    def renvoyer(self, texte: str) -> tuple[int, dict]:
+        adresse = (texte or "").strip().lower()
+        if not ADRESSE_RE.match(adresse) or not self.renvoyer_defi:
+            return 400, {"erreur": "Adresse invalide."}
+        erreur = self.renvoyer_defi(adresse)
+        if erreur:
+            return 409, {"erreur": erreur}
+        log.info("administration : défi renvoyé à %s", adresse)
+        return 200, {"message": f"Nouveau mail de confirmation envoyé à {adresse}."}
 
     def etat(self) -> dict:
         base = self.ouvrir_base()
@@ -233,6 +244,7 @@ function afficherAttente() {
     const td = cellule(tr, "", "boutons");
     const dom = e.adresse.split("@")[1] || "";
     bouton(td, "Autoriser", "", () => appeler("api/autoriser", e.adresse), "Ajoute l'adresse et remet ses mails dans la boîte de réception");
+    bouton(td, "Renvoyer le défi", "second", () => { if (confirm("Envoyer maintenant un nouveau mail de confirmation à " + e.adresse + " ?")) appeler("api/renvoyer", e.adresse); }, "Envoie tout de suite un nouveau mail de confirmation");
     if (dom && !PUBLIQUES.has(dom)) bouton(td,"Tout " + dom, "second", () => { if (confirm("Autoriser toutes les adresses de " + dom + " ?")) appeler("api/autoriser", dom); }, "Autorise tout le domaine");
     corps.appendChild(tr);
   }
@@ -348,7 +360,8 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
                 return self.json(400, {"erreur": "Requête refusée."})
             try:
                 valeur = str(json.loads(self.rfile.read(longueur) or b"{}").get("valeur", ""))
-                actions = {"/api/autoriser": admin.autoriser, "/api/retirer": admin.retirer}
+                actions = {"/api/autoriser": admin.autoriser, "/api/retirer": admin.retirer,
+                           "/api/renvoyer": admin.renvoyer}
                 action = actions.get(self.chemin())
                 if not action:
                     return self.json(404, {"erreur": "Action inconnue."})
