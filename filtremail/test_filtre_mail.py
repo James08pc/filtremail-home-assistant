@@ -197,7 +197,7 @@ class TestFiltre(AvecFauxServeur):
         defi = s.envoyes_smtp[0]
         self.assertEqual(defi["To"], "inconnu@ailleurs.fr")
         mot = self.base.defi("inconnu@ailleurs.fr")[0]
-        texte_defi = defi.get_content()
+        texte_defi = defi.get_body(('plain',)).get_content()
         self.assertIn(fm.mot_espace(mot), texte_defi)
 
         # Réponse qui cite seulement le défi (sans « > » façon Outlook) : ne valide pas
@@ -305,7 +305,7 @@ class TestPageWeb(AvecFauxServeur):
         self.cycle()
         self.serveur.ajouter("INBOX", fabriquer("Inconnu <inconnu@ailleurs.fr>", "Devis"))
         self.cycle()
-        texte = self.serveur.envoyes_smtp[0].get_content()
+        texte = self.serveur.envoyes_smtp[0].get_body(('plain',)).get_content()
         m = re.search(r"https://exemple\.duckdns\.org/filtremail/v/([A-Za-z0-9_-]+)", texte)
         self.assertIsNotNone(m, texte)
         self.assertIn(fm.mot_espace(self.base.defi("inconnu@ailleurs.fr")[0]), texte, "le mot reste en secours")
@@ -426,6 +426,17 @@ class TestOutils(unittest.TestCase):
                                                          lien="https://a.duckdns.org/filtremail/v/" + "0f" * 16))
         for mot in fm.MOTS:
             self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
+
+    def test_version_html(self):
+        lien = "https://a.duckdns.org/filtremail/v/" + "0f" * 16
+        for l in (lien, None):
+            page = fm.html_defi(MOI + '<"x>', fm.mot_espace("lavande"), 14, l)
+            self.assertIn("L A V A N D E", page)
+            self.assertNotIn('<"x>', page, "valeurs échappées")
+            texte = fm.normaliser(re.sub(r"<[^>]+>", " ", page))   # ce que lit le filtre si on cite le HTML
+            for mot in fm.MOTS:
+                self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
+            self.assertEqual(l is not None, lien in page)
 
     def test_mot_avec_accents_et_majuscules(self):
         m = email.message_from_bytes(fabriquer("a@b.fr", "Re: x", "Voici : ZÈBRE"))

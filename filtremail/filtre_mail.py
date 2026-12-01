@@ -39,6 +39,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
+from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -93,6 +94,61 @@ Sans validation, votre message sera supprimé dans {jours} jours.
 
 --
 Message automatique.
+"""
+
+
+def html_defi(adresse_compte: str, mot_espace: str, jours: int, lien: str | None = None) -> str:
+    """Version HTML du défi : mise en page en tableaux et styles en ligne,
+    seule forme lue correctement par Outlook, Gmail et les webmails. Aucune image."""
+    a = escape(adresse_compte)
+    mot = escape(mot_espace)
+    police = "font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
+    if lien:
+        l = escape(lien, quote=True)
+        action = f"""
+<p style="margin:0 0 24px;{police}font-size:15px;line-height:1.6;color:#374151;">
+Pour que votre message soit remis, confirmez votre adresse en un clic&nbsp;:</p>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto 28px;">
+<tr><td align="center" bgcolor="#1d4e89" style="border-radius:6px;">
+<a href="{l}" target="_blank" style="display:inline-block;padding:14px 34px;{police}font-size:16px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:6px;">Confirmer mon adresse</a>
+</td></tr></table>
+<p style="margin:0 0 8px;{police}font-size:13px;line-height:1.6;color:#6b7280;">
+Si le bouton ne fonctionne pas, copiez ce lien dans votre navigateur&nbsp;:</p>
+<p style="margin:0 0 28px;{police}font-size:13px;line-height:1.5;word-break:break-all;"><a href="{l}" target="_blank" style="color:#1d4e89;">{l}</a></p>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="border-top:1px solid #e5e7eb;padding-top:24px;"></td></tr></table>
+<p style="margin:0 0 14px;{police}font-size:14px;line-height:1.6;color:#374151;">
+<strong>Autre possibilité&nbsp;:</strong> répondez à ce mail en écrivant simplement le mot ci-dessous, en minuscules et sans les espaces.</p>"""
+    else:
+        action = f"""
+<p style="margin:0 0 14px;{police}font-size:15px;line-height:1.6;color:#374151;">
+Pour que votre message soit remis, répondez à ce mail en écrivant simplement le mot ci-dessous, en minuscules et sans les espaces&nbsp;:</p>"""
+    return f"""<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Confirmation de votre adresse</title></head>
+<body style="margin:0;padding:0;background-color:#f3f4f6;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f3f4f6">
+<tr><td align="center" style="padding:32px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;background-color:#ffffff;border-radius:8px;border:1px solid #e5e7eb;">
+<tr><td bgcolor="#1d4e89" style="padding:22px 32px;border-radius:8px 8px 0 0;">
+<p style="margin:0;{police}font-size:19px;font-weight:600;color:#ffffff;">Confirmation de votre adresse</p>
+<p style="margin:4px 0 0;{police}font-size:13px;color:#c7d7ee;">Message envoyé à {a}</p>
+</td></tr>
+<tr><td style="padding:30px 32px 10px;">
+<p style="margin:0 0 16px;{police}font-size:15px;line-height:1.6;color:#111827;">Bonjour,</p>
+<p style="margin:0 0 20px;{police}font-size:15px;line-height:1.6;color:#374151;">
+Merci pour votre message. Afin de nous protéger des envois publicitaires, cette adresse ne reçoit que les messages des expéditeurs déjà connus.</p>
+{action}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto 26px;">
+<tr><td align="center" bgcolor="#f3f6fa" style="padding:14px 28px;border:1px dashed #9db4d3;border-radius:6px;font-family:Consolas,'Courier New',monospace;font-size:22px;font-weight:700;letter-spacing:2px;color:#1d4e89;">{mot}</td></tr></table>
+<p style="margin:0 0 26px;{police}font-size:14px;line-height:1.6;color:#374151;">
+Cette démarche n'est à faire qu'une seule fois. Sans confirmation, votre message sera supprimé dans {jours}&nbsp;jours.</p>
+</td></tr>
+<tr><td style="padding:16px 32px 22px;border-top:1px solid #e5e7eb;">
+<p style="margin:0;{police}font-size:12px;line-height:1.5;color:#9ca3af;">Ce message a été envoyé automatiquement. Une fois votre adresse confirmée, vos messages nous parviendront directement.</p>
+</td></tr>
+</table>
+</td></tr></table>
+</body></html>
 """
 
 DEFAUTS = {
@@ -776,10 +832,13 @@ class Compte:
         url = (self.glob.get("url_publique") or "").strip().rstrip("/")
         valeurs = dict(adresse_compte=self.adresse, mot_espace=mot_espace(mot),
                        jours=self.glob["jours_conservation"])
-        if url:
-            m.set_content(MODELE_DEFI_LIEN.format(lien=f"{url}/v/{jeton}", **valeurs))
+        lien = f"{url}/v/{jeton}" if url else None
+        if lien:
+            m.set_content(MODELE_DEFI_LIEN.format(lien=lien, **valeurs))
         else:
             m.set_content(MODELE_DEFI.format(**valeurs))
+        # Version mise en page ; le texte brut reste pour les messageries sans HTML
+        m.add_alternative(html_defi(lien=lien, **valeurs), subtype="html")
         if self.simulation:
             log.info("[%s] (simulation) défi « %s » qui serait envoyé à %s", self.nom, mot, adresse)
             self.base.noter_defi(adresse, mot, self.nom, jeton)   # base en mémoire : un seul défi, comme en réel
