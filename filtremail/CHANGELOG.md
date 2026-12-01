@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.11.0
+
+- Onglet « En attente » : bouton « Supprimer » qui met à la corbeille les mails en attente d'un expéditeur (dans toutes les boîtes) et oublie sa demande, sans l'autoriser ni le bloquer.
+- « Bloquer » (et l'ajout à la liste noire) met aussi à la corbeille ses mails déjà en attente.
+- La boîte qui a reçu chaque demande est affichée.
+
 ## 1.10.0
 
 - Sauvegarde : les mots de passe des boîtes peuvent être inclus, chiffrés avec une phrase secrète choisie à l'export (scrypt + HMAC-SHA256, jamais en clair). Sans phrase, la sauvegarde reste sans mots de passe.

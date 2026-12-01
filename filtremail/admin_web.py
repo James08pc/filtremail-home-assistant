@@ -66,7 +66,9 @@ class Admin:
                  origines: dict[str, str], renvoyer_defi: Callable[[str], str | None] | None = None,
                  config_export: Callable[[], dict] | None = None, origines_noire: dict[str, str] | None = None,
                  mots_de_passe: Callable[[], dict[str, str]] | None = None,
-                 restaurer_comptes: Callable[[list[dict]], tuple[list[str], list[str]]] | None = None):
+                 restaurer_comptes: Callable[[list[dict]], tuple[list[str], list[str]]] | None = None,
+                 supprimer_en_attente: Callable[[str], int] | None = None):
+        self.supprimer_en_attente = supprimer_en_attente   # (adresse ou @domaine) -> nb de mails supprimés
         self.mots_de_passe = mots_de_passe          # () -> {adresse: mot de passe}
         self.restaurer_comptes = restaurer_comptes  # (comptes avec mot de passe) -> (ajoutées, déjà présentes)
         self.ouvrir_base = ouvrir_base                    # () -> Base
@@ -131,8 +133,33 @@ class Admin:
         finally:
             base.db.close()
         log.info("administration : %s ajouté à la liste noire", v)
-        return 200, {"message": f"{v} ajouté à la liste noire : ses prochains mails iront directement "
-                                "en attente, sans défi." if nouveau else f"{v} est déjà dans la liste noire."}
+        msg = (f"{v} ajouté à la liste noire : ses prochains mails iront directement en attente, sans défi."
+               if nouveau else f"{v} est déjà dans la liste noire.")
+        # Ses demandes en attente sont supprimées dans la foulée
+        if self.supprimer_en_attente:
+            try:
+                nb = self.supprimer_en_attente(v)
+            except Exception as e:
+                log.error("administration : suppression des mails en attente de %s impossible : %s", v, e)
+                msg += f" Ses mails en attente n'ont pas pu être supprimés ({e})."
+            else:
+                if nb:
+                    msg += f" {nb} mail(s) en attente mis à la corbeille."
+        return 200, {"message": msg}
+
+    def supprimer(self, texte: str) -> tuple[int, dict]:
+        """Supprime une demande en attente : ses mails vont à la corbeille, sans autoriser ni bloquer."""
+        adresse = (texte or "").strip().lower()
+        if not ADRESSE_RE.match(adresse) or not self.supprimer_en_attente:
+            return 400, {"erreur": "Adresse invalide."}
+        try:
+            nb = self.supprimer_en_attente(adresse)
+        except Exception as e:
+            log.error("administration : suppression des mails en attente de %s impossible : %s", adresse, e)
+            return 502, {"erreur": f"Suppression impossible : {e}"}
+        log.info("administration : demande de %s supprimée (%d mail(s) à la corbeille)", adresse, nb)
+        return 200, {"message": f"Demande de {adresse} supprimée : {nb} mail(s) mis à la corbeille. "
+                                "S'il écrit de nouveau, il recevra un nouveau défi."}
 
     # ---------- retrait (une ou plusieurs entrées)
     def retirer(self, valeurs, liste: str = "blanche") -> tuple[int, dict]:
@@ -483,14 +510,16 @@ function afficherAttente() {
     const s = document.createElement("div"); s.className = "petit"; s.style.fontWeight = "400";
     s.style.color = "var(--doux)"; s.textContent = (e.nb > 1 ? e.nb + " mails — dernier : " : "") + e.sujet;
     td0.appendChild(s);
-    cellule(tr, date(e.recu_le), "petit opt");
+    const tdd = cellule(tr, date(e.recu_le), "petit opt");
+    const bx = document.createElement("div"); bx.textContent = "→ " + e.compte; tdd.appendChild(bx);
     cellule(tr, e.defi_le ? "Défi envoyé le " + date(e.defi_le) : "Pas de défi (pub, robot…)", "petit opt");
     const td = cellule(tr, "", "boutons");
     const dom = e.adresse.split("@")[1] || "";
     bouton(td, "Autoriser", "", () => appeler("api/autoriser", {valeur: e.adresse}), "Ajoute l'adresse et remet ses mails dans la boîte de réception");
     bouton(td, "Renvoyer le défi", "second", () => { if (confirm("Envoyer maintenant un nouveau mail de confirmation à " + e.adresse + " ?")) appeler("api/renvoyer", {valeur: e.adresse}); }, "Envoie tout de suite un nouveau mail de confirmation");
     if (dom && !PUBLIQUES.has(dom)) bouton(td, "Tout " + dom, "second", () => { if (confirm("Autoriser toutes les adresses de " + dom + " ?")) appeler("api/autoriser", {valeur: dom}); }, "Autorise tout le domaine");
-    bouton(td, "Bloquer", "danger", () => { if (confirm("Mettre " + e.adresse + " en liste noire ?\nSes prochains mails iront directement en attente, sans défi.")) appeler("api/bloquer", {valeur: e.adresse}); }, "Ajoute l'adresse à la liste noire");
+    bouton(td, "Bloquer", "danger", () => { if (confirm("Mettre " + e.adresse + " en liste noire ?\nSes mails en attente vont à la corbeille et ses prochains mails seront écartés sans défi.")) appeler("api/bloquer", {valeur: e.adresse}); }, "Liste noire + mails en attente à la corbeille");
+    bouton(td, "Supprimer", "danger", () => { if (confirm("Supprimer la demande de " + e.adresse + " ?\nSes mails en attente (toutes boîtes) vont à la corbeille. S'il réécrit, il recevra un nouveau défi.")) appeler("api/supprimer", {valeur: e.adresse}); }, "Mails en attente à la corbeille, sans bloquer");
     corps.appendChild(tr);
   }
   if (!donnees.en_attente.length) {
@@ -592,7 +621,7 @@ def page_admin(nonce: str) -> bytes:
 {liste("blanche", "Autoriser une adresse (nom@exemple.fr) ou un domaine (exemple.fr)", "Ajouter")}
 {liste("noire", "Bloquer une adresse (nom@exemple.fr) ou un domaine (exemple.fr)", "Bloquer")}
 <section id="p-attente" class="carte cache">
-<table><thead><tr><th>Expéditeur</th><th class="opt">Reçu le</th><th class="opt">Statut</th><th></th></tr></thead>
+<table><thead><tr><th>Expéditeur</th><th class="opt">Reçu le / boîte</th><th class="opt">Statut</th><th></th></tr></thead>
 <tbody id="t-attente"></tbody></table>
 </section>
 <section id="p-sauvegarde" class="carte cache">
@@ -715,6 +744,7 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
                     "/api/retirer": lambda: admin.retirer(corps.get("valeurs") or valeur,
                                                           str(corps.get("liste") or "blanche")),
                     "/api/renvoyer": lambda: admin.renvoyer(valeur),
+                    "/api/supprimer": lambda: admin.supprimer(valeur),
                     "/api/import": lambda: admin.importer(corps.get("donnees"), phrase),
                 }
                 action = actions.get(self.chemin())

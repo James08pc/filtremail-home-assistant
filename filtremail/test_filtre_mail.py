@@ -614,6 +614,24 @@ class TestAdmin(AvecFauxServeur):
             statut, r = self.post("/api/import", {"donnees": export})
         self.assertIn("indiquez la phrase secrète", r["message"])
 
+    def test_supprimer_et_bloquer_jettent_les_mails(self):
+        statut, r = self.post("/api/supprimer", {"valeur": "jean@fournisseur.fr"})
+        self.assertEqual(statut, 200, r)
+        self.assertIn("1 mail(s) mis à la corbeille", r["message"])
+        self.assertIn("Devis 1", self.serveur.sujets("Corbeille"))
+        self.assertNotIn("Devis 1", self.serveur.sujets("En attente"))
+        self.assertIsNone(self.base.defi("jean@fournisseur.fr"), "défi oublié : nouveau défi s'il réécrit")
+        self.assertFalse(self.base.est_autorise("jean@fournisseur.fr"), "ni autorisé…")
+        self.assertIsNone(self.base.sur_liste_noire("jean@fournisseur.fr"), "… ni bloqué")
+        # Bloquer un domaine : ses autres mails en attente partent aussi à la corbeille
+        statut, r = self.post("/api/bloquer", {"valeur": "fournisseur.fr"})
+        self.assertEqual(statut, 200, r)
+        self.assertIn("1 mail(s) en attente mis à la corbeille", r["message"])
+        self.assertEqual(self.serveur.sujets("En attente"), ["Bonjour"])
+        _, etat, _ = self.requete("/api/etat")
+        self.assertEqual([e["adresse"] for e in etat["en_attente"]], ["x@gmail.com"])
+        self.assertEqual(self.post("/api/supprimer", {"valeur": "pas-une-adresse"})[0], 400)
+
     def test_hors_ingress_refuse(self):
         racine = self.demarrer({"172.30.32.2"})
         self.assertEqual(self.requete("/", racine=racine)[0], 403)

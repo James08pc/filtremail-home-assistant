@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -945,18 +945,36 @@ class Compte:
         self.base.noter_defi(adresse, mot, self.nom, jeton)
         log.info("[%s] DÉFI ENVOYÉ  %s (mot : %s%s)", self.nom, adresse, mot, ", avec lien" if url else "")
 
+    def _en_attente_de(self, adresse: str) -> list[int]:
+        self.selectionner(self.quarantaine)
+        typ, data = self.imap.uid("SEARCH", None, "FROM", f'"{adresse}"')
+        candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        uids = []
+        for uid in candidats:
+            m = self.lire_message(uid)
+            if m is not None and adresse_expediteur(m) == adresse:
+                uids.append(uid)
+        return uids
+
+    def jeter(self, adresse: str) -> int:
+        """Met à la corbeille les mails en attente de cet expéditeur. Renvoie leur nombre."""
+        uids = self._en_attente_de(adresse) if self.quarantaine_existe else []
+        if uids:
+            if self.dossier_corbeille:
+                self.deplacer(uids, self.dossier_corbeille)
+            elif not self.simulation:
+                self.imap.uid("STORE", ",".join(map(str, uids)), "+FLAGS.SILENT", r"(\Deleted)")
+                self.imap.expunge()
+            log.info("[%s] %d mail(s) en attente de %s supprimé(s)", self.nom, len(uids), adresse)
+        self.base.sortir_de_quarantaine(self.nom, adresse)
+        self.base.supprimer_defi(adresse)
+        return len(uids)
+
     def liberer(self, adresse: str):
         """Ramène dans la boîte de réception les mails en attente de cet expéditeur."""
         if not self.quarantaine_existe:
             return
-        self.selectionner(self.quarantaine)
-        typ, data = self.imap.uid("SEARCH", None, "FROM", f'"{adresse}"')
-        candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
-        a_bouger = []
-        for uid in candidats:
-            m = self.lire_message(uid)
-            if m is not None and adresse_expediteur(m) == adresse:
-                a_bouger.append(uid)
+        a_bouger = self._en_attente_de(adresse)
         self.deplacer(a_bouger, "INBOX")
         self.base.sortir_de_quarantaine(self.nom, adresse)
         if a_bouger:
@@ -1284,6 +1302,33 @@ def autoriser_et_liberer(cfg: dict, chemin_db: Path, mes_adresses: set[str], val
         base.db.close()
 
 
+def supprimer_en_attente(cfg: dict, chemin_db: Path, mes_adresses: set[str], valeur: str) -> int:
+    """Met à la corbeille les mails en attente couverts par « valeur » (adresse ou @domaine),
+    dans toutes les boîtes. Renvoie le nombre de mails supprimés."""
+    par_nom = {(c.get("nom") or c["adresse"].lower()): c for c in cfg["comptes"]}
+    base = Base(chemin_db)
+    try:
+        cibles = [(a, c) for a, c in base.db.execute("SELECT DISTINCT adresse, compte FROM quarantaine").fetchall()
+                  if correspond(a, valeur)]
+        total = 0
+        for nom_compte in sorted({c for _, c in cibles}):
+            adresses = [a for a, c in cibles if c == nom_compte]
+            if nom_compte not in par_nom:   # boîte retirée de la configuration : on oublie l'entrée
+                for a in adresses:
+                    base.sortir_de_quarantaine(nom_compte, a)
+                continue
+            c = Compte(par_nom[nom_compte], cfg, base, mes_adresses)
+            try:
+                c.connecter()
+                for a in adresses:
+                    total += c.jeter(a)
+            finally:
+                c.fermer()
+        return total
+    finally:
+        base.db.close()
+
+
 def renvoyer_defi(cfg: dict, chemin_db: Path, mes_adresses: set[str], adresse: str) -> str | None:
     """Renvoie tout de suite un défi à un expéditeur en attente (sans attendre
     jours_avant_renvoi_defi). Renvoie un message d'erreur, ou None si c'est envoyé."""
@@ -1385,7 +1430,8 @@ def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: 
                             lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a),
                             lambda: config_exportable(cfg), ORIGINES_NOIRE,
                             lambda: {c["adresse"].lower(): c["mot_de_passe"] for c in cfg["comptes"]},
-                            restaurer_comptes)
+                            restaurer_comptes,
+                            lambda v: supprimer_en_attente(cfg, chemin_db, mes_adresses, v))
     return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
 
 
