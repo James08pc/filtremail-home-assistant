@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.1
+
+- Serveurs qui coupent l'attente IDLE au bout d'environ une minute (Orange) : FiltreMail mesure le délai, puis relance l'IDLE (DONE / IDLE) avant la coupure, sur la même connexion. Plus d'avertissement toutes les minutes ni de pause de 15 s pendant laquelle un mail attendait.
+
 ## 1.11.0
 
 - Onglet « En attente » : bouton « Supprimer » qui met à la corbeille les mails en attente d'un expéditeur (dans toutes les boîtes) et oublie sa demande, sans l'autoriser ni le bloquer.

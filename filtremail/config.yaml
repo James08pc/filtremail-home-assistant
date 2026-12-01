@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.11.0"
+version: "1.11.1"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"

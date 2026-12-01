@@ -71,13 +71,17 @@ class FauxIMAP:
     # --- ce qu'utilise IDLE
     sock = mock.Mock()
     def _new_tag(self): return b"T1"
-    def send(self, data): self.s.commandes.append(data)
+    def send(self, data):
+        self.s.commandes.append(data)
+        self.s.a_acquitter = data
     def shutdown(self): pass
 
     def readline(self):
-        if self.s.commandes and self.s.commandes[-1].endswith(b"IDLE\r\n") and b"+" not in self.s.commandes:
-            self.s.commandes.append(b"+")
+        a, self.s.a_acquitter = getattr(self.s, "a_acquitter", None), None
+        if a and a.endswith(b"IDLE\r\n"):
             return b"+ idling\r\n"
+        if a == b"DONE\r\n":
+            return b"T1 OK IDLE terminated\r\n"
         if not self.s.lignes_idle:
             raise TimeoutError()
         return self.s.lignes_idle.pop(0)
@@ -640,6 +644,52 @@ class TestAdmin(AvecFauxServeur):
 
 
 class TestIdle(AvecFauxServeur):
+    def setUp(self):
+        super().setUp()
+        # Horloge simulée : attendre « delai » secondes sans données fait avancer le temps d'autant
+        self.horloge = [1000.0]
+
+        def pretes(imap, delai):
+            if self.serveur.lignes_idle:
+                return True
+            self.horloge[0] += delai
+            return False
+        self.patchs_idle = [mock.patch.object(fm.Compte, "_donnees_pretes", staticmethod(pretes)),
+                            mock.patch.object(fm.time, "monotonic", lambda: self.horloge[0])]
+        for p in self.patchs_idle:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patchs_idle:
+            p.stop()
+        super().tearDown()
+
+    def test_relance_avant_la_coupure(self):
+        c = self.cycle()
+        self.serveur.lignes_idle = [b""]              # le serveur coupe (fin de connexion)
+        self.horloge[0] += 0                          # coupure « immédiate » ignorée pour l'apprentissage
+        with self.assertRaises(fm.IdleCoupe):
+            c.attendre_nouveaux(120)
+        self.assertEqual(c.duree_idle, 25 * 60)
+        # Coupure au bout de 50 s : la durée d'IDLE est ramenée à 30 s
+        def coupe_apres_50s(imap, delai):
+            if delai >= 50:
+                self.horloge[0] += 50
+                self.serveur.lignes_idle = [b""]
+                return True
+            self.horloge[0] += delai
+            return False
+        with mock.patch.object(fm.Compte, "_donnees_pretes", staticmethod(coupe_apres_50s)):
+            with self.assertRaises(fm.IdleCoupe):
+                c.attendre_nouveaux(120)
+        self.assertEqual(c.duree_idle, 30)
+        # Ensuite : relance DONE / IDLE toutes les 30 s, sans coupure, jusqu'au délai
+        self.serveur.commandes.clear()
+        with mock.patch.object(fm.Compte, "_donnees_pretes", staticmethod(coupe_apres_50s)):
+            self.assertFalse(c.attendre_nouveaux(120))
+        self.assertEqual(self.serveur.commandes.count(b"DONE\r\n"), 3)
+        self.assertEqual(self.serveur.commandes.count(b"T1 IDLE\r\n"), 4)
+
     def test_nouveau_mail_signale(self):
         c = self.cycle()   # premier passage : mémorise le dernier mail traité
         self.serveur.lignes_idle = [b"* 3 EXISTS\r\n"]

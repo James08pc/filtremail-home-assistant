@@ -29,6 +29,7 @@ import logging
 import random
 import re
 import secrets
+import select
 import smtplib
 import sqlite3
 import ssl
@@ -43,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -535,6 +536,12 @@ def cle_message(msg: Message) -> str:
 # Traitement d'un compte
 # --------------------------------------------------------------------------------------
 
+class IdleCoupe(ConnectionError):
+    def __init__(self, message: str, duree: float):
+        super().__init__(message)
+        self.duree = duree
+
+
 class Compte:
     def __init__(self, cfg: dict, glob: dict, base: Base, toutes_mes_adresses: set[str]):
         self.cfg, self.glob, self.base = cfg, glob, base
@@ -550,6 +557,7 @@ class Compte:
         self.quarantaine_existe = False
         self.idle_absent_signale = False
         self.idle_confirme = False
+        self.duree_idle = 25 * 60   # durée d'un IDLE avant relance ; réduite si le serveur coupe plus tôt
 
     # ---------- connexion
     def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
@@ -597,14 +605,43 @@ class Compte:
                 log.info("[%s] IDLE actif : en écoute des nouveaux mails", self.nom)
                 self.idle_confirme = True
             fin = time.monotonic() + delai
+            debut_idle = time.monotonic()
             while True:
-                reste = fin - time.monotonic()
-                if reste <= 0:
+                maintenant = time.monotonic()
+                if maintenant >= fin:
                     return False
-                imap.sock.settimeout(reste)
+                echeance = min(fin, debut_idle + self.duree_idle)
+                if not self._donnees_pretes(imap, max(0.5, echeance - maintenant)):
+                    if time.monotonic() >= fin:
+                        return False
+                    # Relance de l'IDLE avant que le serveur ne coupe (certains coupent au bout de ~1 min)
+                    imap.sock.settimeout(30)
+                    imap.send(b"DONE\r\n")
+                    while True:
+                        ligne = imap.readline()
+                        if not ligne:
+                            raise IdleCoupe("connexion fermée pendant la relance de l'IDLE",
+                                            time.monotonic() - debut_idle)
+                        if re.match(rb"\* \d+ (EXISTS|RECENT)", ligne):
+                            return True
+                        if ligne.startswith(tag):
+                            break
+                    tag = imap._new_tag()
+                    imap.send(tag + b" IDLE\r\n")
+                    if not imap.readline().startswith(b"+"):
+                        raise IdleCoupe("relance de l'IDLE refusée", time.monotonic() - debut_idle)
+                    debut_idle = time.monotonic()
+                    continue
                 ligne = imap.readline()
                 if not ligne or ligne.startswith(b"* BYE"):
-                    raise ConnectionError("connexion IDLE fermée par le serveur")
+                    duree = time.monotonic() - debut_idle
+                    # Le serveur coupe l'IDLE : on le relancera désormais avant cette échéance
+                    nouvelle = max(15, int(duree * 0.6))
+                    if duree >= 5 and nouvelle < self.duree_idle:
+                        self.duree_idle = nouvelle
+                        log.info("[%s] le serveur coupe l'attente IDLE au bout de %d s : relance toutes "
+                                 "les %d s", self.nom, duree, nouvelle)
+                    raise IdleCoupe("connexion IDLE fermée par le serveur", duree)
                 if re.match(rb"\* \d+ (EXISTS|RECENT)", ligne):
                     log.info("[%s] IDLE : nouveau mail signalé par le serveur", self.nom)
                     return True
@@ -615,6 +652,17 @@ class Compte:
                 imap.shutdown()
             except Exception:
                 pass
+
+    @staticmethod
+    def _donnees_pretes(imap, delai: float) -> bool:
+        """Attend (au plus « delai » secondes) que le serveur envoie quelque chose."""
+        sock = imap.sock
+        if getattr(sock, "pending", lambda: 0)():
+            return True
+        sock.settimeout(None)
+        lisibles, _, _ = select.select([sock], [], [], delai)
+        sock.settimeout(60)   # la ligne annoncée doit arriver vite ; jamais de blocage sans fin
+        return bool(lisibles)
 
     def fermer(self):
         if self.imap:
@@ -1487,6 +1535,11 @@ def _boucle(c: "Compte", base: Base, cfg: dict, une_fois: bool):
             continue
         try:
             c.attendre_nouveaux(int(cfg["intervalle_secondes"]))
+        except IdleCoupe as e:
+            # Coupure normale chez certains fournisseurs : on reprend tout de suite (sauf coupure immédiate)
+            log.debug("[%s] %s après %d s", c.nom, e, e.duree)
+            if e.duree < 5:
+                time.sleep(15)
         except Exception as e:
             log.warning("[%s] attente IDLE interrompue (%s), nouvel essai", c.nom, e)
             time.sleep(15)
