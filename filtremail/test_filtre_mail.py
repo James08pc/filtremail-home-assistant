@@ -477,6 +477,80 @@ class TestAdmin(AvecFauxServeur):
         self.requete("/api/autoriser", "jean@fournisseur.fr")
         self.assertEqual(self.requete("/api/renvoyer", "jean@fournisseur.fr")[0], 409)
 
+    def post(self, chemin, corps):
+        import json
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(self.racine + chemin, data=json.dumps(corps).encode(),
+                                     headers={"Content-Type": "application/json", "X-FiltreMail": "admin"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_suppression_groupee(self):
+        for v in ("a@x.fr", "b@x.fr", "c@x.fr"):
+            self.base.autoriser(v, "envoyé")
+        statut, r = self.post("/api/retirer", {"valeurs": ["a@x.fr", "b@x.fr", "@partenaire.fr"], "liste": "blanche"})
+        self.assertEqual(statut, 200, r)
+        self.assertIn("2 entrées retirées", r["message"])
+        self.assertIn("configuration conservée", r["message"])
+        self.assertFalse(self.base.est_autorise("a@x.fr"))
+        self.assertTrue(self.base.est_autorise("c@x.fr"))
+        self.assertTrue(self.base.est_autorise("z@partenaire.fr"), "l'entrée de la configuration reste")
+
+    def test_liste_noire(self):
+        self.base.autoriser("pub@promo.fr", "manuel")
+        statut, r = self.post("/api/bloquer", {"valeur": "promo.fr"})
+        self.assertEqual(statut, 200, r)
+        statut, r = self.post("/api/bloquer", {"valeur": "pub@promo.fr"})
+        self.assertFalse(self.base.est_autorise("pub@promo.fr"), "bloquer retire de la liste blanche")
+        self.assertEqual(self.post("/api/bloquer", {"valeur": "orange.fr"})[0], 400, "domaine grand public")
+        _, etat, _ = self.requete("/api/etat")
+        self.assertEqual({e["valeur"] for e in etat["liste_noire"]}, {"@promo.fr", "pub@promo.fr"})
+        # Un mail d'un domaine bloqué part en attente sans défi
+        envoyes = len(self.serveur.envoyes_smtp)
+        self.serveur.ajouter("INBOX", fabriquer("x@news.promo.fr", "Soldes"))
+        self.cycle()
+        self.assertIn("Soldes", self.serveur.sujets("En attente"))
+        self.assertEqual(len(self.serveur.envoyes_smtp), envoyes)
+        statut, r = self.post("/api/retirer", {"valeurs": ["@promo.fr", "pub@promo.fr"], "liste": "noire"})
+        self.assertEqual(statut, 200, r)
+        self.assertIsNone(self.base.sur_liste_noire("x@news.promo.fr"))
+
+    def test_export_import(self):
+        import json
+        self.base.autoriser("ami@exemple.fr", "envoyé")
+        self.base.noircir("@spam.fr", "manuel")
+        statut, export, h = self.requete("/api/export")
+        self.assertEqual(statut, 200)
+        self.assertIn("attachment", h["Content-Disposition"])
+        self.assertNotIn("mot_de_passe", json.dumps(export), "jamais de mot de passe")
+        self.assertEqual(export["configuration"]["comptes"][0]["adresse"], MOI)
+        statut, csv_, _ = self.requete("/api/export.csv")
+        self.assertIn("blanche;ami@exemple.fr", csv_)
+        self.assertIn("noire;@spam.fr", csv_)
+        # Réimport dans une base vide
+        self.base.db.execute("DELETE FROM liste_blanche")
+        self.base.db.execute("DELETE FROM liste_noire")
+        self.base.db.commit()
+        export["liste_blanche"].append({"valeur": "@gmail.com", "source": "manuel"})   # refusé
+        export["liste_blanche"].append("Nouveau@Exemple.fr")                          # simple texte accepté
+        statut, r = self.post("/api/import", {"donnees": export})
+        self.assertEqual(statut, 200, r)
+        self.assertEqual(self.base.pourquoi_autorise("ami@exemple.fr"), ("ami@exemple.fr", "envoyé"))
+        self.assertEqual(self.base.pourquoi_autorise("y@partenaire.fr")[1], "import",
+                         "une entrée « config » importée devient « import »")
+        self.assertTrue(self.base.est_autorise("nouveau@exemple.fr"))
+        self.assertFalse(self.base.est_autorise("quelquun@gmail.com"))
+        self.assertEqual(self.base.sur_liste_noire("a@spam.fr"), "@spam.fr")
+        self.assertIn("1 entrée(s) ignorée(s)", r["message"])
+        self.assertIn(MOI, r["message"], "rappelle les boîtes à recréer")
+        statut, r = self.post("/api/import", {"donnees": export})
+        self.assertIn("0 entrée(s) ajoutée(s) à la liste blanche", r["message"], "réimport sans doublon")
+        self.assertEqual(self.post("/api/import", {"donnees": {"autre": 1}})[0], 400)
+
     def test_hors_ingress_refuse(self):
         racine = self.demarrer({"172.30.32.2"})
         self.assertEqual(self.requete("/", racine=racine)[0], 403)

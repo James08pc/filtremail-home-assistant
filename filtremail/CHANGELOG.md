@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.0
+
+- Page d'administration : cases à cocher (une par une ou « tout cocher » sur les résultats de la recherche) et bouton « Supprimer la sélection ».
+- Onglet « Liste noire » : bloquer une adresse ou un domaine depuis la page (et bouton « Bloquer » dans « En attente »). La liste noire de la configuration reste prise en compte.
+- Onglet « Sauvegarde » : export complet en .json (listes, domaines, réglages des boîtes, sans les mots de passe), export des listes en .csv pour Excel, et import d'une sauvegarde (ajout sans rien supprimer).
+
 ## 1.8.0
 
 - Fournisseurs préréglés pour les boîtes (IONOS, Orange, Gmail, Free, SFR, La Poste, Bbox, Yahoo, iCloud, Outlook, GMX) : choisir le fournisseur suffit, ou « auto » pour le deviner d'après l'adresse. Les serveurs saisis à la main restent prioritaires.

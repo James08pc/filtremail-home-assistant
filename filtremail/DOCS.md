@@ -79,6 +79,12 @@ de l'app) permet, depuis n'importe quel navigateur connecté à Home Assistant :
 - **En attente** : voir les expéditeurs retenus et les **autoriser** en un clic ;
   leurs mails reviennent aussitôt dans la boîte de réception.
 
+- **Liste noire** : bloquer une adresse ou un domaine (ses mails vont en attente, sans défi).
+- **Sauvegarde** : exporter en .json (listes, domaines, réglages des boîtes — jamais les mots de passe) ou en .csv pour Excel, et réimporter une sauvegarde.
+
+Dans les listes, cochez des lignes (ou « tout cocher » sur les résultats d'une recherche) puis
+**Supprimer la sélection**.
+
 Autoriser tout un domaine de messagerie grand public (gmail.com, orange.fr…) est refusé :
 cela laisserait passer n'importe qui.
 

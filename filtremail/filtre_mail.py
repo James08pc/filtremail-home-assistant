@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -169,7 +169,20 @@ DEFAUTS = {
 }
 
 ORIGINES = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
-            "défi": "a répondu au défi", "lien": "a validé par le lien", "manuel": "approuvé à la main"}
+            "défi": "a répondu au défi", "lien": "a validé par le lien", "manuel": "approuvé à la main",
+            "import": "importé d'une sauvegarde"}
+ORIGINES_NOIRE = {"config": "configuration de l'app", "manuel": "ajouté à la main",
+                  "import": "importé d'une sauvegarde"}
+
+
+def normaliser_entree(texte: str) -> str | None:
+    """« Jean@Exemple.fr » -> adresse ; « exemple.fr » ou « @exemple.fr » -> « @exemple.fr »."""
+    v = (texte or "").strip().lower()
+    if re.match(r"^[^@\s<>\"',;]+@[a-z0-9-]+(\.[a-z0-9-]+)+$", v):
+        return v
+    if re.match(r"^@?[a-z0-9-]+(\.[a-z0-9-]+)+$", v):
+        return "@" + v.lstrip("@")
+    return None
 
 # --------------------------------------------------------------------------------------
 # Outils texte
@@ -366,6 +379,8 @@ class Base:
                 PRIMARY KEY (compte, cle));
             CREATE TABLE IF NOT EXISTS etat (
                 compte TEXT, cle TEXT, valeur TEXT, PRIMARY KEY (compte, cle));
+            CREATE TABLE IF NOT EXISTS liste_noire (
+                valeur TEXT PRIMARY KEY, source TEXT, ajoute_le TEXT);
         """)
         colonnes = [r[1] for r in self.db.execute("PRAGMA table_info(defis)")]
         if "jeton" not in colonnes:   # version 1.4 : lien de validation
@@ -423,6 +438,33 @@ class Base:
 
     def liste(self):
         return self.db.execute("SELECT valeur, source, ajoute_le FROM liste_blanche ORDER BY valeur").fetchall()
+
+    # -- liste noire (configuration + ajouts depuis la page d'administration ou un import)
+    def noircir(self, valeur: str, source: str) -> bool:
+        cur = self.db.execute("INSERT OR IGNORE INTO liste_noire VALUES (?,?,?)",
+                              (valeur.strip().lower(), source, maintenant()))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def synchroniser_noire(self, valeurs: set[str]):
+        for (v,) in self.db.execute("SELECT valeur FROM liste_noire WHERE source='config'").fetchall():
+            if v not in valeurs:
+                self.db.execute("DELETE FROM liste_noire WHERE valeur=?", (v,))
+        for v in valeurs:
+            self.db.execute("INSERT OR IGNORE INTO liste_noire VALUES (?,?,?)", (v, "config", maintenant()))
+        self.db.commit()
+
+    def sur_liste_noire(self, adresse: str) -> str | None:
+        """Entrée de la liste noire qui couvre cette adresse, ou None."""
+        dom = domaine_de(adresse)
+        parties = dom.split(".")
+        candidats = [adresse] + ["@" + ".".join(parties[i:]) for i in range(len(parties) - 1)]
+        r = self.db.execute(f"SELECT valeur FROM liste_noire WHERE valeur IN ({','.join('?' * len(candidats))})",
+                            candidats).fetchone()
+        return r[0] if r else None
+
+    def liste_noire(self):
+        return self.db.execute("SELECT valeur, source, ajoute_le FROM liste_noire ORDER BY valeur").fetchall()
 
     # -- défis
     def defi(self, adresse):
@@ -778,8 +820,9 @@ class Compte:
             log.info("[%s] ACCEPTÉ (votre propre adresse)  %s — %s", self.nom, adresse, sujet)
             return ("garder", None)
         dom = domaine_de(adresse)
-        if any(adresse == n.lower() or dom == n.lower().lstrip("@") or dom.endswith("." + n.lower().lstrip("@"))
-               for n in g["liste_noire"]):
+        if self.base.sur_liste_noire(adresse) or any(
+                adresse == n.lower() or dom == n.lower().lstrip("@") or dom.endswith("." + n.lower().lstrip("@"))
+                for n in g["liste_noire"]):
             log.info("[%s] LISTE NOIRE  %s — %s", self.nom, adresse, sujet)
             self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
             return ("isoler", None)
@@ -1066,6 +1109,7 @@ def main(argv=None):
         log.info("liste blanche : %s retiré (n'est plus dans la configuration)", v)
     for v in depuis_config:
         base.autoriser(v, "config")
+    base.synchroniser_noire({n for n in map(normaliser_entree, cfg["liste_noire"]) if n})
     # Retraits demandés dans la configuration : appliqués une seule fois par valeur, pour ne pas
     # annuler à chaque redémarrage une validation obtenue ensuite (défi réussi, nouvel envoi...).
     a_retirer = {v.lower() for v in cfg["retirer_de_la_liste_blanche"]}
@@ -1216,6 +1260,18 @@ def renvoyer_defi(cfg: dict, chemin_db: Path, mes_adresses: set[str], adresse: s
         base.db.close()
 
 
+def config_exportable(cfg: dict) -> dict:
+    """Configuration à inclure dans une sauvegarde : jamais les mots de passe."""
+    champs = ("nom", "adresse", "fournisseur", "imap_serveur", "imap_port", "smtp_serveur", "smtp_port", "alias")
+    return {
+        "liste_blanche_domaines": list(cfg["liste_blanche_domaines"]),
+        "liste_blanche_adresses": list(cfg["liste_blanche_adresses"]),
+        "liste_noire": list(cfg["liste_noire"]),
+        "comptes": [{k: (", ".join(c[k]) if k == "alias" and isinstance(c.get(k), list) else c[k])
+                     for k in champs if c.get(k)} for c in cfg["comptes"]],
+    }
+
+
 def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
                         hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
     """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
@@ -1224,7 +1280,8 @@ def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: 
     admin = admin_web.Admin(lambda: Base(chemin_db),
                             lambda v: autoriser_et_liberer(cfg, chemin_db, mes_adresses, v, "manuel"),
                             ORIGINES,
-                            lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a))
+                            lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a),
+                            lambda: config_exportable(cfg), ORIGINES_NOIRE)
     return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
 
 
