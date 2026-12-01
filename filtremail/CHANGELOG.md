@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Simulation : un seul défi affiché par expéditeur, comme en fonctionnement réel.
+
 ## 1.1.0
 
 - Réception instantanée (IMAP IDLE) : le serveur prévient l'app dès qu'un mail arrive,

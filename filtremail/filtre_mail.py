@@ -41,7 +41,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -666,6 +666,7 @@ class Compte:
                                          jours=self.glob["jours_conservation"]))
         if self.simulation:
             log.info("[%s] (simulation) défi « %s » qui serait envoyé à %s", self.nom, mot, adresse)
+            self.base.noter_defi(adresse, mot, self.nom)   # base en mémoire : comme en réel, un seul défi
             return
         ctx = ssl.create_default_context()
         serveur = self.cfg.get("smtp_serveur", "smtp.ionos.fr")

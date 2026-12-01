@@ -240,10 +240,14 @@ class TestFiltre(AvecFauxServeur):
     def test_simulation_ne_touche_rien(self):
         s = self.serveur
         s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Devis"))
+        s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Devis bis"))
         self.cfg["simulation"] = True
-        self.cycle()
-        self.assertEqual(s.sujets("INBOX"), ["Devis"])
+        with self.assertLogs("filtre_mail", "INFO") as journal:
+            self.cycle()
+        self.assertEqual(s.sujets("INBOX"), ["Devis", "Devis bis"])
         self.assertNotIn("En attente", s.dossiers)
+        self.assertEqual(sum("(simulation) défi" in l for l in journal.output), 1,
+                         "un seul défi par expéditeur, comme en réel")
         self.assertEqual(s.envoyes_smtp, [])
 
 
