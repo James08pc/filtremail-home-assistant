@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Option `retirer_de_la_liste_blanche` : adresses ou domaines à retirer de la liste blanche apprise.
+- Un domaine ou une adresse enlevé de `liste_blanche_domaines` / `liste_blanche_adresses` n'est plus autorisé.
+- Le journal affiche la liste blanche complète au démarrage, avec l'origine de chaque entrée.
+
 ## 1.1.2
 
 - Journal : chaque mail accepté est noté avec la raison (« vous lui avez déjà écrit »,

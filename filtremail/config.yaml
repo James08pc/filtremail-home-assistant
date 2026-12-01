@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.1.2"
+version: "1.2.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -26,6 +26,7 @@ options:
     - "ionos.fr"
   liste_blanche_adresses: []
   liste_noire: []
+  retirer_de_la_liste_blanche: []
   comptes:
     - nom: "Principal"
       adresse: "vous@votredomaine.fr"
@@ -48,6 +49,8 @@ schema:
   liste_blanche_adresses:
     - str
   liste_noire:
+    - str
+  retirer_de_la_liste_blanche:
     - str
   comptes:
     - nom: str

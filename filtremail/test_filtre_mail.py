@@ -254,6 +254,38 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(s.envoyes_smtp, [])
 
 
+class TestRetraits(AvecFauxServeur):
+    def lancer(self, **options):
+        import json
+        cfg = {"comptes": [{"adresse": MOI, "mot_de_passe": "x"}], **options}
+        chemin = Path(self.tmp.name) / "config.json"
+        chemin.write_text(json.dumps(cfg), encoding="utf-8")
+        try:
+            fm.main(["--config", str(chemin), "--donnees", self.tmp.name, "--une-fois"])
+        finally:
+            for h in list(fm.log.handlers):
+                fm.log.removeHandler(h)
+                h.close()
+
+    def test_retrait_et_synchronisation(self):
+        self.base.db.close()
+        self.base = fm.Base(Path(self.tmp.name) / "filtre_mail.db")   # la base qu'utilise main()
+        self.base.autoriser("ami@x.fr", "envoyé")
+        self.base.autoriser("@vieux.fr", "config")
+        self.base.autoriser("@gmail.com", "manuel")
+        self.lancer(liste_blanche_domaines=["neuf.fr"],
+                    retirer_de_la_liste_blanche=["ami@x.fr", "gmail.com", "neuf.fr"])
+        self.assertFalse(self.base.est_autorise("ami@x.fr"))
+        self.assertFalse(self.base.est_autorise("a@vieux.fr"), "plus dans la configuration")
+        self.assertFalse(self.base.est_autorise("a@gmail.com"), "« gmail.com » = le domaine")
+        self.assertTrue(self.base.est_autorise("a@neuf.fr"), "la configuration l'emporte")
+
+        # Retrait appliqué une seule fois : une validation ultérieure n'est pas annulée
+        self.base.autoriser("ami@x.fr", "défi")
+        self.lancer(liste_blanche_domaines=["neuf.fr"], retirer_de_la_liste_blanche=["ami@x.fr"])
+        self.assertTrue(self.base.est_autorise("ami@x.fr"))
+
+
 class TestIdle(AvecFauxServeur):
     def test_nouveau_mail_signale(self):
         c = self.cycle()   # premier passage : mémorise le dernier mail traité

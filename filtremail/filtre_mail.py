@@ -41,7 +41,7 @@ from email.message import EmailMessage, Message
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -82,7 +82,11 @@ DEFAUTS = {
     "liste_noire": [],
     "simulation": False,
     "idle": True,
+    "retirer_de_la_liste_blanche": [],
 }
+
+ORIGINES = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
+            "défi": "a répondu au défi", "manuel": "approuvé à la main"}
 
 # --------------------------------------------------------------------------------------
 # Outils texte
@@ -269,9 +273,21 @@ class Base:
         return cur.rowcount > 0
 
     def retirer(self, valeur: str) -> bool:
-        cur = self.db.execute("DELETE FROM liste_blanche WHERE valeur=?", (valeur.strip().lower(),))
+        v = valeur.strip().lower()
+        variantes = [v] if "@" in v else [v, "@" + v]   # « gmail.com » = le domaine @gmail.com
+        cur = self.db.execute(f"DELETE FROM liste_blanche WHERE valeur IN ({','.join('?' * len(variantes))})",
+                              variantes)
         self.db.commit()
         return cur.rowcount > 0
+
+    def synchroniser_config(self, valeurs: set[str]) -> list[str]:
+        """Retire les entrées venues de la configuration qui n'y figurent plus."""
+        perimees = [r[0] for r in self.db.execute("SELECT valeur FROM liste_blanche WHERE source='config'")
+                    if r[0] not in valeurs]
+        for v in perimees:
+            self.db.execute("DELETE FROM liste_blanche WHERE valeur=?", (v,))
+        self.db.commit()
+        return perimees
 
     def est_autorise(self, adresse: str) -> bool:
         return self.pourquoi_autorise(adresse) is not None
@@ -632,9 +648,7 @@ class Compte:
             return ("isoler", None)
         motif = self.base.pourquoi_autorise(adresse)
         if motif:
-            origines = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
-                        "défi": "a répondu au défi", "manuel": "approuvé à la main"}
-            log.info("[%s] ACCEPTÉ (%s : %s)  %s — %s", self.nom, origines.get(motif[1], motif[1]),
+            log.info("[%s] ACCEPTÉ (%s : %s)  %s — %s", self.nom, ORIGINES.get(motif[1], motif[1]),
                      motif[0], adresse, sujet)
             return ("garder", None)
 
@@ -762,7 +776,7 @@ def charger_config(chemin: Path) -> dict:
         # Home Assistant fournit les alias sous forme de texte « a@x.fr, b@y.fr »
         if isinstance(c.get("alias"), str):
             c["alias"] = [a.strip() for a in c["alias"].split(",") if a.strip()]
-    for cle in ("liste_blanche_domaines", "liste_blanche_adresses", "liste_noire"):
+    for cle in ("liste_blanche_domaines", "liste_blanche_adresses", "liste_noire", "retirer_de_la_liste_blanche"):
         cfg[cle] = [v.strip() for v in cfg.get(cle) or [] if v and v.strip()]
     return cfg
 
@@ -804,10 +818,26 @@ def main(argv=None):
     configurer_journal(donnees, a.verbeux)
     base = Base(donnees / "filtre_mail.db")
 
-    for v in cfg["liste_blanche_adresses"]:
+    depuis_config = {v.lower() for v in cfg["liste_blanche_adresses"]} | \
+                    {"@" + d.lower().lstrip("@") for d in cfg["liste_blanche_domaines"]}
+    for v in base.synchroniser_config(depuis_config):
+        log.info("liste blanche : %s retiré (n'est plus dans la configuration)", v)
+    for v in depuis_config:
         base.autoriser(v, "config")
-    for d in cfg["liste_blanche_domaines"]:
-        base.autoriser("@" + d.lower().lstrip("@"), "config")
+    # Retraits demandés dans la configuration : appliqués une seule fois par valeur, pour ne pas
+    # annuler à chaque redémarrage une validation obtenue ensuite (défi réussi, nouvel envoi...).
+    a_retirer = {v.lower() for v in cfg["retirer_de_la_liste_blanche"]}
+    for (cle,) in base.db.execute("SELECT cle FROM etat WHERE compte='_retraits'").fetchall():
+        if cle not in a_retirer:
+            base.db.execute("DELETE FROM etat WHERE compte='_retraits' AND cle=?", (cle,))
+    base.db.commit()
+    for v in sorted(a_retirer):
+        if v in depuis_config or "@" + v.lstrip("@") in depuis_config:
+            log.warning("liste blanche : %s est aussi dans liste_blanche_adresses / liste_blanche_domaines, "
+                        "retirez-le de là", v)
+        elif base.lire("_retraits", v) is None:
+            log.info("liste blanche : %s %s", v, "retiré" if base.retirer(v) else "n'y figurait pas")
+            base.ecrire("_retraits", v, maintenant())
 
     if a.autoriser or a.retirer or a.liste:
         for v in a.autoriser or []:
@@ -818,6 +848,11 @@ def main(argv=None):
             for valeur, source, date in base.liste():
                 print(f"{valeur:45} {source:8} {date[:10]}")
         return
+
+    entrees = base.liste()
+    log.info("liste blanche : %d entrée(s)", len(entrees))
+    for valeur, source, date in entrees:
+        log.info("    %-45s %s (%s)", valeur, ORIGINES.get(source, source), date[:10])
 
     mes_adresses = set()
     for c in cfg["comptes"]:

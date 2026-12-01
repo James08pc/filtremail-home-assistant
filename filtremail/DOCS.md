@@ -33,8 +33,11 @@ Au premier lancement, les mails déjà présents ne sont pas touchés.
 | `liste_blanche_domaines` | Domaines toujours acceptés (sous-domaines compris), ex. `mabanque.fr`. |
 | `liste_blanche_adresses` | Adresses toujours acceptées. |
 | `liste_noire` | Adresses ou domaines toujours isolés, sans défi. |
+| `retirer_de_la_liste_blanche` | Adresses (ou domaines, ex. `gmail.com`) à retirer de la liste blanche apprise. Le retrait est fait une fois au redémarrage ; l'adresse peut ensuite être revalidée normalement (défi, nouvel envoi). |
 | `comptes[].alias` | Vos autres adresses qui arrivent dans la même boîte, séparées par des virgules. |
 
 Les serveurs IONOS sont `imap.ionos.fr` (993) et `smtp.ionos.fr` (465). L'identifiant est l'adresse complète.
+
+Au démarrage, le **Journal** affiche toute la liste blanche avec l'origine de chaque entrée.
 
 La liste blanche apprise (réponses aux défis, mails envoyés, approbations manuelles) est enregistrée dans `/data/filtre_mail.db`. Elle est incluse dans les sauvegardes de Home Assistant.
