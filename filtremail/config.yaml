@@ -1,0 +1,58 @@
+name: "FiltreMail"
+version: "1.0.0"
+slug: "filtremail"
+description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
+url: "https://github.com/James08pc/filtremail-home-assistant"
+arch:
+  - aarch64
+  - amd64
+  - armv7
+init: false
+startup: application
+boot: auto
+options:
+  simulation: true
+  intervalle_secondes: 120
+  jours_conservation: 14
+  jours_avant_renvoi_defi: 3
+  max_defis_par_heure: 20
+  dossier_quarantaine: "En attente"
+  liste_blanche_domaines:
+    - "chorus-pro.gouv.fr"
+    - "impots.gouv.fr"
+    - "urssaf.fr"
+    - "ameli.fr"
+    - "ionos.fr"
+  liste_blanche_adresses: []
+  liste_noire: []
+  comptes:
+    - nom: "Principal"
+      adresse: "vous@votredomaine.fr"
+      mot_de_passe: ""
+      imap_serveur: "imap.ionos.fr"
+      imap_port: 993
+      smtp_serveur: "smtp.ionos.fr"
+      smtp_port: 465
+      alias: ""
+schema:
+  simulation: bool
+  intervalle_secondes: int(30,3600)
+  jours_conservation: int(0,365)
+  jours_avant_renvoi_defi: int(1,30)
+  max_defis_par_heure: int(1,200)
+  dossier_quarantaine: str
+  liste_blanche_domaines:
+    - str
+  liste_blanche_adresses:
+    - str
+  liste_noire:
+    - str
+  comptes:
+    - nom: str
+      adresse: email
+      mot_de_passe: password
+      imap_serveur: str
+      imap_port: port
+      smtp_serveur: str
+      smtp_port: port
+      alias: str?

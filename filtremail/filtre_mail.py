@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""
+FiltreMail - filtre anti-publicité par « challenge-réponse » pour boîtes IMAP (IONOS, etc.).
+
+Principe :
+  * expéditeur connu (liste blanche)  -> le mail reste dans la boîte de réception ;
+  * expéditeur inconnu                -> le mail part dans le dossier « En attente »
+                                         et l'expéditeur reçoit un mot à renvoyer ;
+  * bonne réponse                     -> l'expéditeur passe en liste blanche et
+                                         ses mails reviennent dans la boîte de réception ;
+  * sans réponse                      -> suppression (corbeille) après N jours.
+
+Les personnes à qui vous écrivez (dossier Envoyés) passent automatiquement en liste blanche.
+Si vous déplacez vous-même un mail de « En attente » vers la boîte de réception,
+son expéditeur est aussi ajouté à la liste blanche.
+
+Aucune dépendance externe : bibliothèque standard Python 3.9+.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import email
+import email.utils
+import hashlib
+import imaplib
+import json
+import logging
+import random
+import re
+import smtplib
+import sqlite3
+import ssl
+import sys
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
+from email.message import EmailMessage, Message
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+VERSION = "1.0.0"
+log = logging.getLogger("filtre_mail")
+
+# Mots sans accents, faciles à taper au téléphone.
+MOTS = [
+    "abricot", "balcon", "cerise", "dauphin", "etoile", "falaise", "girafe", "horloge",
+    "igloo", "jardin", "kiwi", "lavande", "marron", "nuage", "olive", "papillon",
+    "quartier", "renard", "sapin", "tomate", "vanille", "wagon", "zebre", "bougie",
+    "citron", "domino", "fourmi", "gateau", "hibou", "lapin", "melon", "navire",
+    "orage", "poivre", "radis", "soleil", "tulipe", "violon", "bambou", "castor",
+]
+
+MODELE_DEFI = """Bonjour,
+
+Vous avez écrit à {adresse_compte}.
+Pour bloquer la publicité, cette adresse ne reçoit que les messages
+des expéditeurs déjà connus.
+
+Pour que votre message soit remis, répondez à ce mail en écrivant
+simplement le mot ci-dessous, en minuscules et sans les espaces :
+
+        {mot_espace}
+
+Vous n'aurez à le faire qu'une seule fois.
+Sans réponse, votre message sera supprimé dans {jours} jours.
+
+--
+Message automatique.
+"""
+
+DEFAUTS = {
+    "intervalle_secondes": 120,
+    "jours_conservation": 14,
+    "jours_avant_renvoi_defi": 3,
+    "max_defis_par_heure": 20,
+    "dossier_quarantaine": "En attente",
+    "liste_blanche_domaines": [],
+    "liste_blanche_adresses": [],
+    "liste_noire": [],
+    "simulation": False,
+}
+
+# --------------------------------------------------------------------------------------
+# Outils texte
+# --------------------------------------------------------------------------------------
+
+def normaliser(texte: str) -> str:
+    """minuscules, sans accents, tout ce qui n'est pas une lettre devient un espace."""
+    t = unicodedata.normalize("NFKD", texte or "")
+    t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+    return re.sub(r"[^a-z]+", " ", t)
+
+
+def decoder_entete(valeur) -> str:
+    if valeur is None:
+        return ""
+    try:
+        return str(make_header(decode_header(str(valeur))))
+    except Exception:
+        return str(valeur)
+
+
+def adresse_expediteur(msg: Message) -> str:
+    return email.utils.parseaddr(decoder_entete(msg.get("From")))[1].strip().lower()
+
+
+def domaine_de(adresse: str) -> str:
+    return adresse.rsplit("@", 1)[-1] if "@" in adresse else ""
+
+
+def texte_du_message(msg: Message) -> str:
+    """Texte de la réponse, sans les lignes citées (« > ... »)."""
+    plain, html = [], []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.get_content_maintype() == "multipart":
+            continue
+        if part.get("Content-Disposition", "").lower().startswith("attachment"):
+            continue
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            charset = part.get_content_charset() or "utf-8"
+            contenu = part.get_payload(decode=True).decode(charset, errors="replace")
+        except Exception:
+            continue
+        (plain if ctype == "text/plain" else html).append(contenu)
+    if plain:
+        texte = "\n".join(plain)
+    else:
+        texte = "\n".join(html)
+        texte = re.sub(r"(?is)<blockquote.*?</blockquote>", " ", texte)
+        texte = re.sub(r"(?s)<[^>]+>", " ", texte)
+    lignes = [l for l in texte.splitlines() if not l.lstrip().startswith(">")]
+    return "\n".join(lignes)
+
+
+def contient_mot(msg: Message, mot: str) -> bool:
+    """Le mot attendu figure-t-il (en entier) dans la réponse ou son objet ?
+    Le défi affiche le mot lettre par lettre (« M A R R O N ») : la simple citation
+    du défi dans la réponse ne suffit donc pas à valider."""
+    texte = normaliser(texte_du_message(msg) + " " + decoder_entete(msg.get("Subject")))
+    return re.search(rf"\b{re.escape(mot)}\b", texte) is not None
+
+
+def raison_sans_defi(msg: Message, adresse: str) -> str | None:
+    """Renvoie une raison de NE PAS envoyer de défi (mail automatique, spam...), sinon None.
+    Évite d'envoyer des défis à des robots ou à des adresses usurpées par les spammeurs."""
+    if not adresse or "@" not in adresse:
+        return "expéditeur illisible"
+    local = adresse.split("@")[0]
+    if re.search(r"no-?reply|do-?not-?reply|ne-?pas-?repondre|mailer-daemon|postmaster|bounce|"
+                 r"newsletter|notification|^news$|^marketing", local):
+        return "adresse automatique"
+    if msg.get("Return-Path", "").strip() == "<>":
+        return "message de service (retour vide)"
+    if msg.get("List-Unsubscribe") or msg.get("List-Id"):
+        return "envoi en masse (lien de désinscription)"
+    if msg.get("Precedence", "").strip().lower() in ("bulk", "list", "junk"):
+        return "envoi en masse (Precedence)"
+    auto = msg.get("Auto-Submitted", "").strip().lower()
+    if auto and auto != "no":
+        return "réponse automatique"
+    if msg.get("X-FiltreMail"):
+        return "défi d'un autre filtre"
+    if msg.get("X-Spam-Flag", "").strip().lower() == "yes" or \
+       msg.get("X-Spam-Status", "").strip().lower().startswith("yes"):
+        return "classé spam"
+    ui = msg.get("X-UI-Filterresults", "").lower()            # en-tête anti-spam IONOS
+    if re.search(r"(^|[;\s])junk:", ui):
+        return "classé spam (IONOS)"
+    auth = " ".join(msg.get_all("Authentication-Results") or []).lower()
+    if auth and "spf=pass" not in auth and "dkim=pass" not in auth:
+        return "expéditeur non authentifié (SPF/DKIM)"
+    return None
+
+
+def mot_espace(mot: str) -> str:
+    return " ".join(mot.upper())
+
+# --------------------------------------------------------------------------------------
+# Noms de dossiers IMAP (UTF-7 modifié)
+# --------------------------------------------------------------------------------------
+
+def imap_utf7_decoder(nom: str) -> str:
+    def rempl(m):
+        bloc = m.group(1)
+        if bloc == "":
+            return "&"
+        b = bloc.replace(",", "/")
+        b += "=" * (-len(b) % 4)
+        return base64.b64decode(b).decode("utf-16-be")
+    return re.sub(r"&([A-Za-z0-9+,]*)-", rempl, nom)
+
+
+def imap_utf7_encoder(nom: str) -> str:
+    res, tampon = [], []
+
+    def vider():
+        if tampon:
+            b = base64.b64encode("".join(tampon).encode("utf-16-be")).decode().rstrip("=")
+            res.append("&" + b.replace("/", ",") + "-")
+            tampon.clear()
+    for c in nom:
+        if 0x20 <= ord(c) <= 0x7E:
+            vider()
+            res.append("&-" if c == "&" else c)
+        else:
+            tampon.append(c)
+    vider()
+    return "".join(res)
+
+
+def q(nom: str) -> str:
+    """Nom de dossier encodé et entre guillemets pour les commandes IMAP."""
+    n = imap_utf7_encoder(nom) if not re.search(r"&[A-Za-z0-9+,]*-", nom) else nom
+    return '"' + n.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+LIST_RE = re.compile(r'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<nom>.+)$')
+
+# --------------------------------------------------------------------------------------
+# Base de données locale
+# --------------------------------------------------------------------------------------
+
+class Base:
+    def __init__(self, chemin: Path):
+        self.db = sqlite3.connect(str(chemin))
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS liste_blanche (
+                valeur TEXT PRIMARY KEY, source TEXT, ajoute_le TEXT);
+            CREATE TABLE IF NOT EXISTS defis (
+                adresse TEXT PRIMARY KEY, mot TEXT, compte TEXT, envoye_le TEXT, nb_envois INTEGER);
+            CREATE TABLE IF NOT EXISTS quarantaine (
+                compte TEXT, cle TEXT, adresse TEXT, sujet TEXT, recu_le TEXT,
+                PRIMARY KEY (compte, cle));
+            CREATE TABLE IF NOT EXISTS etat (
+                compte TEXT, cle TEXT, valeur TEXT, PRIMARY KEY (compte, cle));
+        """)
+        self.db.commit()
+
+    # -- état (dernier UID traité, etc.)
+    def lire(self, compte, cle, defaut=None):
+        r = self.db.execute("SELECT valeur FROM etat WHERE compte=? AND cle=?", (compte, cle)).fetchone()
+        return r[0] if r else defaut
+
+    def ecrire(self, compte, cle, valeur):
+        self.db.execute("INSERT OR REPLACE INTO etat VALUES (?,?,?)", (compte, cle, str(valeur)))
+        self.db.commit()
+
+    # -- liste blanche
+    def autoriser(self, valeur: str, source: str) -> bool:
+        valeur = valeur.strip().lower()
+        if not valeur:
+            return False
+        cur = self.db.execute("INSERT OR IGNORE INTO liste_blanche VALUES (?,?,?)",
+                              (valeur, source, maintenant()))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def retirer(self, valeur: str) -> bool:
+        cur = self.db.execute("DELETE FROM liste_blanche WHERE valeur=?", (valeur.strip().lower(),))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def est_autorise(self, adresse: str) -> bool:
+        dom = domaine_de(adresse)
+        candidats = [adresse, "@" + dom]
+        parties = dom.split(".")
+        candidats += ["@" + ".".join(parties[i:]) for i in range(1, len(parties) - 1)]
+        q_ = ",".join("?" * len(candidats))
+        return self.db.execute(f"SELECT 1 FROM liste_blanche WHERE valeur IN ({q_})",
+                               candidats).fetchone() is not None
+
+    def liste(self):
+        return self.db.execute("SELECT valeur, source, ajoute_le FROM liste_blanche ORDER BY valeur").fetchall()
+
+    # -- défis
+    def defi(self, adresse):
+        return self.db.execute("SELECT mot, envoye_le, nb_envois FROM defis WHERE adresse=?",
+                               (adresse,)).fetchone()
+
+    def noter_defi(self, adresse, mot, compte):
+        ancien = self.defi(adresse)
+        nb = (ancien[2] if ancien else 0) + 1
+        self.db.execute("INSERT OR REPLACE INTO defis VALUES (?,?,?,?,?)",
+                        (adresse, mot, compte, maintenant(), nb))
+        self.db.commit()
+
+    def supprimer_defi(self, adresse):
+        self.db.execute("DELETE FROM defis WHERE adresse=?", (adresse,))
+        self.db.commit()
+
+    def defis_derniere_heure(self, compte) -> int:
+        limite = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        return self.db.execute("SELECT COUNT(*) FROM defis WHERE compte=? AND envoye_le>?",
+                               (compte, limite)).fetchone()[0]
+
+    # -- quarantaine
+    def mettre_en_quarantaine(self, compte, cle, adresse, sujet):
+        self.db.execute("INSERT OR REPLACE INTO quarantaine VALUES (?,?,?,?,?)",
+                        (compte, cle, adresse, sujet, maintenant()))
+        self.db.commit()
+
+    def etait_en_quarantaine(self, compte, cle) -> bool:
+        return self.db.execute("SELECT 1 FROM quarantaine WHERE compte=? AND cle=?",
+                               (compte, cle)).fetchone() is not None
+
+    def sortir_de_quarantaine(self, compte, adresse):
+        self.db.execute("DELETE FROM quarantaine WHERE compte=? AND adresse=?", (compte, adresse))
+        self.db.commit()
+
+    def purger(self, jours):
+        limite = (datetime.now(timezone.utc) - timedelta(days=jours + 1)).isoformat()
+        self.db.execute("DELETE FROM quarantaine WHERE recu_le<?", (limite,))
+        self.db.execute("DELETE FROM defis WHERE envoye_le<?", (limite,))
+        self.db.commit()
+
+
+def maintenant() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def cle_message(msg: Message) -> str:
+    mid = (msg.get("Message-ID") or "").strip()
+    if mid:
+        return mid
+    brut = f"{msg.get('Date')}|{msg.get('From')}|{msg.get('Subject')}"
+    return "sans-id:" + hashlib.sha1(brut.encode("utf-8", "replace")).hexdigest()
+
+# --------------------------------------------------------------------------------------
+# Traitement d'un compte
+# --------------------------------------------------------------------------------------
+
+class Compte:
+    def __init__(self, cfg: dict, glob: dict, base: Base, toutes_mes_adresses: set[str]):
+        self.cfg, self.glob, self.base = cfg, glob, base
+        self.adresse = cfg["adresse"].lower()
+        self.nom = cfg.get("nom") or self.adresse
+        self.mes_adresses = toutes_mes_adresses
+        self.simulation = bool(glob.get("simulation"))
+        self.quarantaine = glob["dossier_quarantaine"]
+        self.imap: imaplib.IMAP4_SSL | None = None
+        self.dossier_envoyes = cfg.get("dossier_envoyes")
+        self.dossier_corbeille = cfg.get("dossier_corbeille")
+        self.quarantaine_existe = False
+
+    # ---------- connexion
+    def connecter(self):
+        ctx = ssl.create_default_context()
+        self.imap = imaplib.IMAP4_SSL(self.cfg.get("imap_serveur", "imap.ionos.fr"),
+                                      int(self.cfg.get("imap_port", 993)), ssl_context=ctx, timeout=60)
+        self.imap.login(self.cfg.get("identifiant", self.adresse), self.cfg["mot_de_passe"])
+        try:  # les capacités (MOVE, UIDPLUS) sont souvent annoncées seulement après connexion
+            typ, dat = self.imap.capability()
+            if typ == "OK" and dat and dat[-1]:
+                self.imap.capabilities = tuple(dat[-1].decode().upper().split())
+        except Exception:
+            pass
+        self.detecter_dossiers()
+
+    def fermer(self):
+        if self.imap:
+            try:
+                self.imap.logout()
+            except Exception:
+                pass
+            self.imap = None
+
+    def dossiers(self) -> list[tuple[str, str]]:
+        typ, data = self.imap.list()
+        res = []
+        for ligne in data or []:
+            if not ligne:
+                continue
+            s = ligne.decode("utf-8", "replace") if isinstance(ligne, bytes) else str(ligne)
+            m = LIST_RE.match(s)
+            if not m:
+                continue
+            nom = m.group("nom").strip()
+            if nom.startswith('"') and nom.endswith('"'):
+                nom = nom[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            res.append((m.group("flags").lower(), nom))
+        return res
+
+    def detecter_dossiers(self):
+        liste = self.dossiers()
+        noms = {imap_utf7_decoder(n).lower(): n for _, n in liste}
+
+        def trouver(drapeau, candidats):
+            for flags, n in liste:
+                if drapeau in flags:
+                    return n
+            for c in candidats:
+                for dec, n in noms.items():
+                    if dec == c or dec.endswith("/" + c) or dec.endswith("." + c):
+                        return n
+            return None
+        if not self.dossier_envoyes:
+            self.dossier_envoyes = trouver("\\sent", ["éléments envoyés", "envoyés", "sent",
+                                                      "sent items", "gesendete objekte"])
+        if not self.dossier_corbeille:
+            self.dossier_corbeille = trouver("\\trash", ["corbeille", "trash", "éléments supprimés",
+                                                         "deleted items", "papierkorb"])
+        existe = any(imap_utf7_decoder(n).lower() == self.quarantaine.lower() for _, n in liste)
+        self.quarantaine_existe = existe or not self.simulation
+        if not existe:
+            if self.simulation:
+                log.info("[%s] (simulation) le dossier « %s » serait créé", self.nom, self.quarantaine)
+            else:
+                typ, _ = self.imap.create(q(self.quarantaine))
+                log.info("[%s] dossier « %s » créé (%s)", self.nom, self.quarantaine, typ)
+                try:
+                    self.imap.subscribe(q(self.quarantaine))
+                except Exception:
+                    pass
+
+    # ---------- primitives IMAP
+    def selectionner(self, dossier, lecture_seule=False) -> int | None:
+        typ, data = self.imap.select(q(dossier) if dossier != "INBOX" else "INBOX", readonly=lecture_seule)
+        if typ != "OK":
+            raise RuntimeError(f"impossible d'ouvrir le dossier {dossier}: {data}")
+        _, uv = self.imap.response("UIDVALIDITY")
+        return int(uv[-1]) if uv and uv[-1] else None
+
+    def uids_apres(self, dernier: int) -> list[int]:
+        typ, data = self.imap.uid("SEARCH", None, f"UID {dernier + 1}:*")
+        uids = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        return sorted(u for u in uids if u > dernier)
+
+    def uid_max(self) -> int:
+        typ, data = self.imap.uid("SEARCH", None, "ALL")
+        uids = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        return max(uids) if uids else 0
+
+    def lire_message(self, uid: int, complet=False) -> Message | None:
+        partie = "BODY.PEEK[]" if complet else "BODY.PEEK[HEADER]"
+        typ, data = self.imap.uid("FETCH", str(uid), f"({partie})")
+        if typ != "OK":
+            return None
+        for item in data or []:
+            if isinstance(item, tuple) and len(item) >= 2:
+                return email.message_from_bytes(item[1])
+        return None
+
+    def deplacer(self, uids: list[int], destination: str):
+        if not uids:
+            return
+        if self.simulation:
+            log.info("[%s] (simulation) %d mail(s) seraient déplacés vers « %s »",
+                     self.nom, len(uids), destination)
+            return
+        ens = ",".join(str(u) for u in uids)
+        dest = q(destination) if destination != "INBOX" else "INBOX"
+        if "MOVE" in self.imap.capabilities:
+            typ, data = self.imap.uid("MOVE", ens, dest)
+            if typ == "OK":
+                return
+            log.warning("[%s] MOVE refusé (%s), méthode COPY", self.nom, data)
+        typ, data = self.imap.uid("COPY", ens, dest)
+        if typ != "OK":
+            raise RuntimeError(f"copie vers {destination} impossible: {data}")
+        self.imap.uid("STORE", ens, "+FLAGS.SILENT", r"(\Deleted)")
+        if "UIDPLUS" in self.imap.capabilities:
+            self.imap.uid("EXPUNGE", ens)
+        else:
+            self.imap.expunge()
+
+    # ---------- étapes
+    def importer_envoyes(self):
+        """Ajoute à la liste blanche tous les destinataires des mails envoyés."""
+        if not self.dossier_envoyes:
+            log.warning("[%s] dossier des mails envoyés introuvable (paramètre « dossier_envoyes »)", self.nom)
+            return
+        uv = self.selectionner(self.dossier_envoyes, lecture_seule=True)
+        if str(uv) != self.base.lire(self.nom, "envoyes_uidvalidity"):
+            self.base.ecrire(self.nom, "envoyes_uidvalidity", uv)
+            self.base.ecrire(self.nom, "envoyes_dernier_uid", 0)
+        dernier = int(self.base.lire(self.nom, "envoyes_dernier_uid", 0))
+        uids = self.uids_apres(dernier)
+        ajouts = 0
+        for i in range(0, len(uids), 200):
+            lot = uids[i:i + 200]
+            typ, data = self.imap.uid("FETCH", ",".join(map(str, lot)),
+                                      "(BODY.PEEK[HEADER.FIELDS (TO CC BCC X-FILTREMAIL AUTO-SUBMITTED)])")
+            for item in data or []:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    continue
+                m = email.message_from_bytes(item[1])
+                if m.get("X-FiltreMail") or m.get("Auto-Submitted", "no").lower() != "no":
+                    continue
+                champs = [decoder_entete(v) for k in ("To", "Cc", "Bcc") for v in (m.get_all(k) or [])]
+                for _, adr in email.utils.getaddresses(champs):
+                    adr = adr.strip().lower()
+                    if "@" in adr and adr not in self.mes_adresses and self.base.autoriser(adr, "envoyé"):
+                        ajouts += 1
+            self.base.ecrire(self.nom, "envoyes_dernier_uid", lot[-1])
+        if ajouts:
+            log.info("[%s] %d destinataire(s) ajouté(s) à la liste blanche depuis les mails envoyés",
+                     self.nom, ajouts)
+
+    def traiter_reception(self):
+        uv = self.selectionner("INBOX")
+        if str(uv) != self.base.lire(self.nom, "inbox_uidvalidity"):
+            self.base.ecrire(self.nom, "inbox_uidvalidity", uv)
+            if self.simulation:
+                # Simulation : on montre ce qui serait fait sur les 50 derniers mails.
+                typ, data = self.imap.uid("SEARCH", None, "ALL")
+                tous = sorted(int(x) for x in (data[0] or b"").split()) if typ == "OK" else []
+                self.base.ecrire(self.nom, "inbox_dernier_uid", tous[-50] - 1 if len(tous) >= 50 else 0)
+                log.info("[%s] (simulation) analyse des %d derniers mails", self.nom, min(50, len(tous)))
+            else:
+                # Premier lancement (ou boîte réinitialisée) : on ne touche pas aux mails déjà présents.
+                self.base.ecrire(self.nom, "inbox_dernier_uid", self.uid_max())
+                log.info("[%s] premier passage : les mails déjà présents ne sont pas filtrés", self.nom)
+                return
+        dernier = int(self.base.lire(self.nom, "inbox_dernier_uid", 0))
+        a_isoler, a_liberer = [], set()
+        uids = self.uids_apres(dernier)
+        for uid in uids:
+            try:
+                action = self.decider(uid)
+            except Exception as e:  # un mail illisible ne doit pas bloquer les autres
+                log.exception("[%s] erreur sur le mail UID %s : %s", self.nom, uid, e)
+                action = ("garder", None)
+            if action[0] == "isoler":
+                a_isoler.append(uid)
+            elif action[0] == "liberer":
+                a_liberer.add(action[1])
+        self.deplacer(a_isoler, self.quarantaine)
+        if uids:
+            self.base.ecrire(self.nom, "inbox_dernier_uid", uids[-1])
+        for adresse in a_liberer:
+            self.liberer(adresse)
+
+    def decider(self, uid: int):
+        msg = self.lire_message(uid)
+        if msg is None:
+            return ("garder", None)
+        adresse = adresse_expediteur(msg)
+        sujet = decoder_entete(msg.get("Subject"))[:120]
+        cle = cle_message(msg)
+        g = self.glob
+
+        if self.base.etait_en_quarantaine(self.nom, cle):
+            # Vous avez remis ce mail dans la boîte de réception : expéditeur approuvé.
+            self.base.autoriser(adresse, "manuel")
+            self.base.supprimer_defi(adresse)
+            log.info("[%s] APPROUVÉ À LA MAIN  %s", self.nom, adresse)
+            return ("liberer", adresse)
+        if adresse in self.mes_adresses:
+            raison = raison_sans_defi(msg, adresse)
+            if raison and ("spam" in raison or "authentifié" in raison):
+                # Les spammeurs se font souvent passer pour vous-même.
+                log.info("[%s] EN ATTENTE (votre adresse usurpée : %s) — %s", self.nom, raison, sujet)
+                self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
+                return ("isoler", None)
+            return ("garder", None)
+        dom = domaine_de(adresse)
+        if any(adresse == n.lower() or dom == n.lower().lstrip("@") or dom.endswith("." + n.lower().lstrip("@"))
+               for n in g["liste_noire"]):
+            log.info("[%s] LISTE NOIRE  %s — %s", self.nom, adresse, sujet)
+            self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
+            return ("isoler", None)
+        if self.base.est_autorise(adresse):
+            return ("garder", None)
+
+        defi = self.base.defi(adresse)
+        if defi:
+            complet = self.lire_message(uid, complet=True)
+            if complet is not None and contient_mot(complet, defi[0]):
+                self.base.autoriser(adresse, "défi")
+                self.base.supprimer_defi(adresse)
+                log.info("[%s] VALIDÉ  %s a renvoyé le bon mot", self.nom, adresse)
+                return ("liberer", adresse)
+
+        self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
+        raison = raison_sans_defi(msg, adresse)
+        if raison:
+            log.info("[%s] EN ATTENTE (sans défi : %s)  %s — %s", self.nom, raison, adresse, sujet)
+            return ("isoler", None)
+        if defi:
+            envoye = datetime.fromisoformat(defi[1])
+            if datetime.now(timezone.utc) - envoye < timedelta(days=g["jours_avant_renvoi_defi"]):
+                log.info("[%s] EN ATTENTE (défi déjà envoyé)  %s — %s", self.nom, adresse, sujet)
+                return ("isoler", None)
+        if self.base.defis_derniere_heure(self.nom) >= g["max_defis_par_heure"]:
+            log.warning("[%s] EN ATTENTE (limite de défis/heure atteinte)  %s", self.nom, adresse)
+            return ("isoler", None)
+        self.envoyer_defi(msg, adresse, sujet, defi[0] if defi else random.choice(MOTS))
+        return ("isoler", None)
+
+    def envoyer_defi(self, original: Message, adresse: str, sujet: str, mot: str):
+        m = EmailMessage()
+        m["From"] = email.utils.formataddr((self.cfg.get("nom_affiche", ""), self.adresse))
+        m["To"] = adresse
+        m["Subject"] = f"Re: {sujet}" if sujet and not sujet.lower().startswith("re:") else (sujet or "Votre message")
+        m["Date"] = email.utils.formatdate(localtime=True)
+        m["Message-ID"] = email.utils.make_msgid(domain=domaine_de(self.adresse) or None)
+        if original.get("Message-ID"):
+            m["In-Reply-To"] = original["Message-ID"]
+            m["References"] = original["Message-ID"]
+        m["Auto-Submitted"] = "auto-replied"
+        m["X-Auto-Response-Suppress"] = "All"
+        m["X-FiltreMail"] = "defi"
+        m.set_content(MODELE_DEFI.format(adresse_compte=self.adresse, mot_espace=mot_espace(mot),
+                                         jours=self.glob["jours_conservation"]))
+        if self.simulation:
+            log.info("[%s] (simulation) défi « %s » qui serait envoyé à %s", self.nom, mot, adresse)
+            return
+        ctx = ssl.create_default_context()
+        serveur = self.cfg.get("smtp_serveur", "smtp.ionos.fr")
+        port = int(self.cfg.get("smtp_port", 465))
+        if port == 465:
+            smtp = smtplib.SMTP_SSL(serveur, port, context=ctx, timeout=60)
+        else:
+            smtp = smtplib.SMTP(serveur, port, timeout=60)
+            smtp.starttls(context=ctx)
+        with smtp:
+            smtp.login(self.cfg.get("identifiant", self.adresse), self.cfg["mot_de_passe"])
+            smtp.send_message(m, from_addr=self.adresse, to_addrs=[adresse])
+        self.base.noter_defi(adresse, mot, self.nom)
+        log.info("[%s] DÉFI ENVOYÉ  %s (mot : %s)", self.nom, adresse, mot)
+
+    def liberer(self, adresse: str):
+        """Ramène dans la boîte de réception les mails en attente de cet expéditeur."""
+        if not self.quarantaine_existe:
+            return
+        self.selectionner(self.quarantaine)
+        typ, data = self.imap.uid("SEARCH", None, "FROM", f'"{adresse}"')
+        candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        a_bouger = []
+        for uid in candidats:
+            m = self.lire_message(uid)
+            if m is not None and adresse_expediteur(m) == adresse:
+                a_bouger.append(uid)
+        self.deplacer(a_bouger, "INBOX")
+        self.base.sortir_de_quarantaine(self.nom, adresse)
+        if a_bouger:
+            log.info("[%s] %d mail(s) de %s remis dans la boîte de réception", self.nom, len(a_bouger), adresse)
+
+    def expirer(self):
+        jours = int(self.glob["jours_conservation"])
+        if jours <= 0 or not self.quarantaine_existe:
+            return
+        self.selectionner(self.quarantaine)
+        mois = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        d = datetime.now() - timedelta(days=jours)
+        limite = f"{d.day:02d}-{mois[d.month - 1]}-{d.year}"   # indépendant de la langue du système
+        typ, data = self.imap.uid("SEARCH", None, "BEFORE", limite)
+        uids = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        if not uids:
+            return
+        if self.dossier_corbeille:
+            self.deplacer(uids, self.dossier_corbeille)
+            log.info("[%s] %d mail(s) non validé(s) depuis %d jours mis à la corbeille",
+                     self.nom, len(uids), jours)
+        elif not self.simulation:
+            ens = ",".join(map(str, uids))
+            self.imap.uid("STORE", ens, "+FLAGS.SILENT", r"(\Deleted)")
+            self.imap.expunge()
+            log.info("[%s] %d mail(s) non validé(s) depuis %d jours supprimés", self.nom, len(uids), jours)
+
+    def cycle(self):
+        self.connecter()
+        try:
+            self.importer_envoyes()
+            self.traiter_reception()
+            self.expirer()
+        finally:
+            self.fermer()
+
+# --------------------------------------------------------------------------------------
+# Programme principal
+# --------------------------------------------------------------------------------------
+
+def charger_config(chemin: Path) -> dict:
+    with open(chemin, encoding="utf-8") as f:
+        cfg = json.load(f)
+    for k, v in DEFAUTS.items():
+        cfg.setdefault(k, v)
+    if not cfg.get("comptes"):
+        raise SystemExit("La configuration ne contient aucun compte (« comptes »).")
+    for c in cfg["comptes"]:
+        if not c.get("adresse") or not c.get("mot_de_passe"):
+            raise SystemExit(f"Compte « {c.get('nom') or c.get('adresse') or '?'} » : "
+                             "l'adresse et le mot de passe sont obligatoires.")
+        # Home Assistant fournit les alias sous forme de texte « a@x.fr, b@y.fr »
+        if isinstance(c.get("alias"), str):
+            c["alias"] = [a.strip() for a in c["alias"].split(",") if a.strip()]
+    for cle in ("liste_blanche_domaines", "liste_blanche_adresses", "liste_noire"):
+        cfg[cle] = [v.strip() for v in cfg.get(cle) or [] if v and v.strip()]
+    return cfg
+
+
+def configurer_journal(dossier: Path, verbeux: bool):
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
+    log.setLevel(logging.DEBUG if verbeux else logging.INFO)
+    fichier = RotatingFileHandler(dossier / "filtre_mail.log", maxBytes=2_000_000, backupCount=3,
+                                  encoding="utf-8")
+    fichier.setFormatter(fmt)
+    log.addHandler(fichier)
+    if sys.stdout is not None:
+        console = logging.StreamHandler(sys.stdout)
+        console.setFormatter(fmt)
+        log.addHandler(console)
+
+
+def main(argv=None):
+    ici = Path(__file__).resolve().parent
+    p = argparse.ArgumentParser(description="Filtre anti-pub par challenge-réponse (IMAP/SMTP).")
+    p.add_argument("--config", type=Path, default=ici / "config.json")
+    p.add_argument("--donnees", type=Path, default=None,
+                   help="dossier de la base et du journal (défaut : à côté de la config)")
+    p.add_argument("--une-fois", action="store_true", help="un seul passage puis quitter")
+    p.add_argument("--simulation", action="store_true",
+                   help="n'envoie rien et ne déplace rien, affiche seulement les décisions")
+    p.add_argument("--test", action="store_true", help="teste la connexion et affiche les dossiers")
+    p.add_argument("--autoriser", metavar="ADRESSE_OU_@DOMAINE", nargs="+")
+    p.add_argument("--retirer", metavar="ADRESSE_OU_@DOMAINE", nargs="+")
+    p.add_argument("--liste", action="store_true", help="affiche la liste blanche")
+    p.add_argument("-v", "--verbeux", action="store_true")
+    a = p.parse_args(argv)
+
+    cfg = charger_config(a.config)
+    if a.simulation:
+        cfg["simulation"] = True
+    donnees = a.donnees or a.config.resolve().parent
+    donnees.mkdir(parents=True, exist_ok=True)
+    configurer_journal(donnees, a.verbeux)
+    base = Base(donnees / "filtre_mail.db")
+    if cfg["simulation"] and not (a.autoriser or a.retirer or a.liste):
+        # Simulation : on travaille sur une copie en mémoire, la vraie base n'est pas modifiée.
+        memoire = sqlite3.connect(":memory:")
+        base.db.backup(memoire)
+        base.db.close()
+        base.db = memoire
+
+    for v in cfg["liste_blanche_adresses"]:
+        base.autoriser(v, "config")
+    for d in cfg["liste_blanche_domaines"]:
+        base.autoriser("@" + d.lower().lstrip("@"), "config")
+
+    if a.autoriser or a.retirer or a.liste:
+        for v in a.autoriser or []:
+            print(("ajouté : " if base.autoriser(v, "manuel") else "déjà présent : ") + v)
+        for v in a.retirer or []:
+            print(("retiré : " if base.retirer(v) else "absent : ") + v)
+        if a.liste:
+            for valeur, source, date in base.liste():
+                print(f"{valeur:45} {source:8} {date[:10]}")
+        return
+
+    mes_adresses = set()
+    for c in cfg["comptes"]:
+        mes_adresses.add(c["adresse"].lower())
+        mes_adresses.update(x.lower() for x in c.get("alias", []))
+    comptes = [Compte(c, cfg, base, mes_adresses) for c in cfg["comptes"]]
+
+    if a.test:
+        for c in comptes:
+            c.simulation = True
+            try:
+                c.connecter()
+                print(f"[{c.nom}] connexion OK")
+                for flags, nom in c.dossiers():
+                    print(f"    {imap_utf7_decoder(nom):40} {flags}")
+                print(f"    -> envoyés : {c.dossier_envoyes} | corbeille : {c.dossier_corbeille}")
+                c.fermer()
+                ctx = ssl.create_default_context()
+                port = int(c.cfg.get("smtp_port", 465))
+                srv = c.cfg.get("smtp_serveur", "smtp.ionos.fr")
+                s = smtplib.SMTP_SSL(srv, port, context=ctx, timeout=30) if port == 465 else smtplib.SMTP(srv, port, timeout=30)
+                if port != 465:
+                    s.starttls(context=ctx)
+                s.login(c.cfg.get("identifiant", c.adresse), c.cfg["mot_de_passe"])
+                s.quit()
+                print(f"[{c.nom}] envoi SMTP OK")
+            except Exception as e:
+                print(f"[{c.nom}] ÉCHEC : {e}")
+        return
+
+    log.info("FiltreMail %s démarré (%d compte(s)%s)", VERSION, len(comptes),
+             ", SIMULATION" if cfg["simulation"] else "")
+    while True:
+        for c in comptes:
+            try:
+                c.cycle()
+            except Exception as e:
+                log.error("[%s] cycle interrompu : %s", c.nom, e)
+                c.fermer()
+        base.purger(int(cfg["jours_conservation"]))
+        if a.une_fois:
+            break
+        time.sleep(int(cfg["intervalle_secondes"]))
+
+
+if __name__ == "__main__":
+    main()

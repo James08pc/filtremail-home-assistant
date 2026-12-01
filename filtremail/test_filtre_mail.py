@@ -1,0 +1,265 @@
+"""Tests de FiltreMail avec un faux serveur IMAP/SMTP (aucune connexion réelle)."""
+import email
+import re
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+from unittest import mock
+
+import filtre_mail as fm
+
+MOI = "moi@mondomaine.fr"
+
+
+def fabriquer(de, sujet="Bonjour", corps="Salut", entetes=None, mid=None):
+    m = EmailMessage()
+    m["From"] = de
+    m["To"] = MOI
+    m["Subject"] = sujet
+    m["Message-ID"] = mid or email.utils.make_msgid()
+    for k, v in (entetes or {}).items():
+        m[k] = v
+    m.set_content(corps)
+    return m.as_bytes()
+
+
+class FauxServeur:
+    def __init__(self):
+        self.dossiers = {"INBOX": [], "Gesendete Objekte": [], "Corbeille": []}
+        self.flags = {"Gesendete Objekte": "\\Sent", "Corbeille": "\\Trash"}
+        self.prochain = 1
+        self.envoyes_smtp = []
+
+    def ajouter(self, dossier, brut, date=None):
+        uid = self.prochain
+        self.prochain += 1
+        self.dossiers[dossier].append({"uid": uid, "brut": brut, "date": date or datetime.now()})
+        return uid
+
+    def sujets(self, dossier):
+        return [fm.decoder_entete(email.message_from_bytes(m["brut"])["Subject"])
+                for m in self.dossiers[dossier]]
+
+
+class FauxIMAP:
+    def __init__(self, serveur):
+        self.s = serveur
+        self.capabilities = ("IMAP4REV1",)
+        self.courant = None
+
+    @staticmethod
+    def _nom(n):
+        return n[1:-1] if n.startswith('"') else n
+
+    def login(self, u, p): return "OK", [b"ok"]
+    def logout(self): return "BYE", [b""]
+    def capability(self): return "OK", [b"IMAP4rev1 MOVE UIDPLUS"]
+
+    def list(self):
+        lignes = []
+        for n in self.s.dossiers:
+            f = self.s.flags.get(n, "")
+            lignes.append(f'(\\HasNoChildren{" " + f if f else ""}) "/" "{n}"'.encode())
+        return "OK", lignes
+
+    def create(self, n):
+        self.s.dossiers.setdefault(self._nom(n), [])
+        return "OK", [b""]
+
+    def subscribe(self, n): return "OK", [b""]
+
+    def select(self, n, readonly=False):
+        n = self._nom(n)
+        if n not in self.s.dossiers:
+            return "NO", [b"inexistant"]
+        self.courant = n
+        return "OK", [str(len(self.s.dossiers[n])).encode()]
+
+    def response(self, code): return code, [b"42"]
+
+    def expunge(self): return "OK", []
+
+    def _ens(self, uids):
+        return {int(x) for x in uids.split(",")}
+
+    def uid(self, cmd, *args):
+        boite = self.s.dossiers[self.courant]
+        cmd = cmd.upper()
+        if cmd == "SEARCH":
+            crit = [a for a in args if a is not None]
+            res = list(boite)
+            if crit[0].startswith("UID "):
+                debut = int(crit[0][4:].split(":")[0])
+                res = [m for m in boite if m["uid"] >= debut] or boite[-1:]
+            elif crit[0] == "FROM":
+                cible = crit[1].strip('"')
+                res = [m for m in boite if cible in (email.message_from_bytes(m["brut"])["From"] or "")]
+            elif crit[0] == "BEFORE":
+                limite = datetime.strptime(crit[1], "%d-%b-%Y")
+                res = [m for m in boite if m["date"] < limite]
+            return "OK", [" ".join(str(m["uid"]) for m in res).encode()]
+        if cmd == "FETCH":
+            voulus = self._ens(args[0])
+            data = []
+            for m in boite:
+                if m["uid"] in voulus:
+                    brut = m["brut"]
+                    if "HEADER" in args[1]:
+                        brut = brut.split(b"\n\n", 1)[0] + b"\n\n"
+                    data += [(f"1 (UID {m['uid']} BODY[] {{{len(brut)}}}".encode(), brut), b")"]
+            return "OK", data
+        if cmd == "MOVE":
+            voulus, dest = self._ens(args[0]), self._nom(args[1])
+            for m in [m for m in boite if m["uid"] in voulus]:
+                boite.remove(m)
+                self.s.ajouter(dest, m["brut"], m["date"])
+            return "OK", [b""]
+        raise AssertionError(f"commande inattendue {cmd}")
+
+
+class FauxSMTP:
+    def __init__(self, serveur): self.s = serveur
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def login(self, u, p): pass
+    def send_message(self, m, from_addr=None, to_addrs=None): self.s.envoyes_smtp.append(m)
+
+
+class TestFiltre(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.serveur = FauxServeur()
+        self.base = fm.Base(Path(self.tmp.name) / "t.db")
+        self.cfg = dict(fm.DEFAUTS)
+        self.cfg["comptes"] = [{"adresse": MOI, "mot_de_passe": "x"}]
+        self.patchs = [
+            mock.patch.object(fm.imaplib, "IMAP4_SSL", lambda *a, **k: FauxIMAP(self.serveur)),
+            mock.patch.object(fm.smtplib, "SMTP_SSL", lambda *a, **k: FauxSMTP(self.serveur)),
+        ]
+        for p in self.patchs:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patchs:
+            p.stop()
+        self.base.db.close()
+        self.tmp.cleanup()
+
+    def cycle(self):
+        c = fm.Compte(self.cfg["comptes"][0], self.cfg, self.base, {MOI})
+        c.cycle()
+        return c
+
+    def test_scenario_complet(self):
+        s = self.serveur
+        s.ajouter("INBOX", fabriquer("ancien@pub.com", "Mail déjà là"))
+        s.ajouter("Gesendete Objekte", fabriquer(MOI, "Mon envoi").replace(
+            f"To: {MOI}".encode(), b"To: Ami <ami@exemple.fr>"))
+        self.cycle()  # premier passage : rien ne bouge
+        self.assertEqual(s.sujets("INBOX"), ["Mail déjà là"])
+        self.assertIn("En attente", s.dossiers)
+        self.assertTrue(self.base.est_autorise("ami@exemple.fr"))
+
+        s.ajouter("INBOX", fabriquer("Ami <ami@exemple.fr>", "De l'ami"))
+        s.ajouter("INBOX", fabriquer("Inconnu <inconnu@ailleurs.fr>", "Devis"))
+        s.ajouter("INBOX", fabriquer("Promo <promo@shop.com>", "-50%",
+                                     entetes={"List-Unsubscribe": "<mailto:u@shop.com>"}))
+        s.ajouter("INBOX", fabriquer("Robot <no-reply@site.fr>", "Alerte"))
+        self.cycle()
+        self.assertEqual(s.sujets("INBOX"), ["Mail déjà là", "De l'ami"])
+        self.assertEqual(sorted(s.sujets("En attente")), ["-50%", "Alerte", "Devis"])
+        self.assertEqual(len(s.envoyes_smtp), 1, "un seul défi : pas aux robots ni à la pub")
+        defi = s.envoyes_smtp[0]
+        self.assertEqual(defi["To"], "inconnu@ailleurs.fr")
+        mot = self.base.defi("inconnu@ailleurs.fr")[0]
+        texte_defi = defi.get_content()
+        self.assertIn(fm.mot_espace(mot), texte_defi)
+
+        # Réponse qui cite seulement le défi (sans « > » façon Outlook) : ne valide pas
+        s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "RE: Devis", "Ok ?\n\n" + texte_defi))
+        self.cycle()
+        self.assertFalse(self.base.est_autorise("inconnu@ailleurs.fr"))
+        self.assertEqual(len(s.envoyes_smtp), 1, "pas de nouveau défi avant 3 jours")
+
+        # Bonne réponse : validé, ses mails reviennent
+        s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Re: Devis",
+                                     f"{mot.capitalize()} !\n\n> " + texte_defi.replace("\n", "\n> ")))
+        self.cycle()
+        self.assertTrue(self.base.est_autorise("inconnu@ailleurs.fr"))
+        self.assertIn("Devis", s.sujets("INBOX"))
+        self.assertIn("RE: Devis", s.sujets("INBOX"))
+        self.assertEqual(sorted(s.sujets("En attente")), ["-50%", "Alerte"])
+
+        # Approbation manuelle : on remet « Alerte » dans la boîte de réception
+        c = FauxIMAP(s)
+        c.select('"En attente"')
+        uid = [m["uid"] for m in s.dossiers["En attente"]
+               if email.message_from_bytes(m["brut"])["Subject"] == "Alerte"][0]
+        c.uid("MOVE", str(uid), "INBOX")
+        self.cycle()
+        self.assertTrue(self.base.est_autorise("no-reply@site.fr"))
+        self.assertIn("Alerte", s.sujets("INBOX"))
+
+        # Expiration : un mail vieux de 20 jours part à la corbeille
+        s.ajouter("En attente", fabriquer("vieux@spam.ru", "Vieux"), datetime.now() - timedelta(days=20))
+        self.cycle()
+        self.assertEqual(s.sujets("Corbeille"), ["Vieux"])
+        self.assertEqual(s.sujets("En attente"), ["-50%"])
+
+    def test_usurpation_de_mon_adresse(self):
+        s = self.serveur
+        self.cycle()
+        s.ajouter("INBOX", fabriquer(MOI, "Payez la rançon", entetes={"X-UI-Filterresults": "junk:10;"}))
+        s.ajouter("INBOX", fabriquer(MOI, "Note pour moi"))
+        self.cycle()
+        self.assertEqual(s.sujets("INBOX"), ["Note pour moi"])
+        self.assertEqual(s.envoyes_smtp, [])
+
+    def test_simulation_ne_touche_rien(self):
+        s = self.serveur
+        s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Devis"))
+        self.cfg["simulation"] = True
+        self.cycle()
+        self.assertEqual(s.sujets("INBOX"), ["Devis"])
+        self.assertNotIn("En attente", s.dossiers)
+        self.assertEqual(s.envoyes_smtp, [])
+
+
+class TestOutils(unittest.TestCase):
+    def test_modele_ne_contient_aucun_mot(self):
+        texte = fm.normaliser(fm.MODELE_DEFI.format(adresse_compte=MOI, mot_espace="X Y", jours=14))
+        for mot in fm.MOTS:
+            self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
+
+    def test_mot_avec_accents_et_majuscules(self):
+        m = email.message_from_bytes(fabriquer("a@b.fr", "Re: x", "Voici : ZÈBRE"))
+        self.assertTrue(fm.contient_mot(m, "zebre"))
+        m = email.message_from_bytes(fabriquer("a@b.fr", "Re: x", "> zebre\nmerci"))
+        self.assertFalse(fm.contient_mot(m, "zebre"))
+
+    def test_utf7(self):
+        for nom in ["Éléments envoyés", "En attente", "A&B", "Corbeille"]:
+            self.assertEqual(fm.imap_utf7_decoder(fm.imap_utf7_encoder(nom)), nom)
+        self.assertEqual(fm.imap_utf7_encoder("Éléments"), "&AMk-l&AOk-ments")
+
+    def test_domaines(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = fm.Base(Path(d) / "x.db")
+            b.autoriser("@mabanque.fr", "test")
+            self.assertTrue(b.est_autorise("info@alertes.mabanque.fr"))
+            self.assertFalse(b.est_autorise("x@pasmabanque.fr"))
+            b.db.close()
+
+    def test_raisons(self):
+        m = email.message_from_bytes(fabriquer("x@y.fr", entetes={
+            "Authentication-Results": "mx.ionos.fr; spf=fail; dkim=none"}))
+        self.assertIn("authentifié", fm.raison_sans_defi(m, "x@y.fr"))
+        m = email.message_from_bytes(fabriquer("x@y.fr", entetes={
+            "Authentication-Results": "mx.ionos.fr; spf=pass"}))
+        self.assertIsNone(fm.raison_sans_defi(m, "x@y.fr"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,39 @@
+# FiltreMail
+
+L'app trie vos mails : les expéditeurs connus arrivent dans la boîte de réception, les inconnus doivent prouver qu'ils sont humains.
+
+- **Expéditeur connu** : le mail reste dans la boîte de réception.
+- **Expéditeur inconnu** : le mail va dans le dossier **« En attente »**. L'expéditeur reçoit un mail lui demandant de répondre avec un mot (ex. `marron`).
+- **Bonne réponse** : l'expéditeur est validé définitivement et ses mails reviennent dans la boîte de réception.
+- **Newsletters, pub, `noreply`, spam signalé par IONOS** : le mail va directement « En attente », **sans défi**.
+- **Sans réponse** : le mail part à la corbeille au bout de `jours_conservation` jours.
+
+Les destinataires de vos mails envoyés passent automatiquement en liste blanche. Pour approuver un expéditeur à la main, **déplacez son mail de « En attente » vers la boîte de réception**, dans Thunderbird ou le webmail.
+
+Au premier lancement, les mails déjà présents ne sont pas touchés.
+
+## Mise en route
+
+1. Dans **Configuration**, renseignez l'adresse et le mot de passe de chaque boîte. Ajoutez un bloc par boîte dans `comptes`.
+2. Complétez `liste_blanche_domaines` avec les services qui vous écrivent automatiquement : banque, fournisseurs, Chorus Pro… Ils ne répondront jamais à un défi.
+3. Démarrez l'app en laissant **`simulation: true`**. Le **Journal** montre ce qui serait fait sur vos 50 derniers mails, sans rien déplacer ni envoyer.
+4. Si le résultat vous convient, passez `simulation` à `false` et redémarrez l'app.
+
+## Options
+
+| Option | Rôle |
+|---|---|
+| `simulation` | `true` : aucun mail déplacé ni envoyé, les décisions sont seulement affichées. |
+| `intervalle_secondes` | Fréquence de vérification. |
+| `jours_conservation` | Délai avant la mise à la corbeille des mails non validés (0 = jamais). |
+| `jours_avant_renvoi_defi` | Un même expéditeur ne reçoit pas plus d'un défi pendant ce délai. |
+| `max_defis_par_heure` | Limite qui protège la réputation de votre adresse. |
+| `dossier_quarantaine` | Nom du dossier créé dans chaque boîte. |
+| `liste_blanche_domaines` | Domaines toujours acceptés (sous-domaines compris), ex. `mabanque.fr`. |
+| `liste_blanche_adresses` | Adresses toujours acceptées. |
+| `liste_noire` | Adresses ou domaines toujours isolés, sans défi. |
+| `comptes[].alias` | Vos autres adresses qui arrivent dans la même boîte, séparées par des virgules. |
+
+Les serveurs IONOS sont `imap.ionos.fr` (993) et `smtp.ionos.fr` (465). L'identifiant est l'adresse complète.
+
+La liste blanche apprise (réponses aux défis, mails envoyés, approbations manuelles) est enregistrée dans `/data/filtre_mail.db`. Elle est incluse dans les sauvegardes de Home Assistant.
