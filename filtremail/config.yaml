@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.5.0"
+version: "1.6.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -10,6 +10,11 @@ arch:
 init: false
 startup: application
 boot: auto
+# Page d'administration dans la barre latérale (authentifiée par Home Assistant)
+ingress: true
+ingress_port: 8100
+panel_icon: mdi:email-check-outline
+panel_title: FiltreMail
 options:
   simulation: true
   idle: true

@@ -381,6 +381,95 @@ class TestPageWeb(AvecFauxServeur):
         self.assertEqual(len(__import__("zlib").decompress(idat)), hauteur * (1 + largeur * 3))
 
 
+class TestAdmin(AvecFauxServeur):
+    def setUp(self):
+        super().setUp()
+        self.base.db.close()
+        self.base = fm.Base(Path(self.tmp.name) / "filtre_mail.db")
+        self.base.autoriser("@partenaire.fr", "config")
+        self.serveurs = []
+        self.racine = self.demarrer({"127.0.0.1"})
+        # Deux inconnus du même domaine écrivent : leurs mails partent en attente
+        self.cycle()
+        self.serveur.ajouter("INBOX", fabriquer("Jean <jean@fournisseur.fr>", "Devis 1"))
+        self.serveur.ajouter("INBOX", fabriquer("paul@fournisseur.fr", "Devis 2"))
+        self.serveur.ajouter("INBOX", fabriquer("x@gmail.com", "Bonjour"))
+        self.cycle()
+
+    def demarrer(self, ips):
+        s = fm.demarrer_page_admin(self.cfg, Path(self.tmp.name), {MOI}, port=0, hote="127.0.0.1",
+                                   ips_autorisees=ips)
+        self.serveurs.append(s)
+        return f"http://127.0.0.1:{s.server_address[1]}"
+
+    def tearDown(self):
+        for s in self.serveurs:
+            s.shutdown()
+            s.server_close()
+        super().tearDown()
+
+    def requete(self, chemin, valeur=None, entetes=None, racine=None):
+        import json
+        import urllib.error
+        import urllib.request
+        h = {"Content-Type": "application/json", "X-FiltreMail": "admin"} if valeur is not None else {}
+        h.update(entetes or {})
+        req = urllib.request.Request((racine or self.racine) + chemin, headers=h,
+                                     data=json.dumps({"valeur": valeur}).encode() if valeur is not None else None)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                corps, statut, hd = r.read().decode(), r.status, dict(r.headers)
+        except urllib.error.HTTPError as e:
+            corps, statut, hd = e.read().decode(), e.code, dict(e.headers)
+        if hd.get("Content-Type", "").startswith("application/json"):
+            corps = json.loads(corps)
+        return statut, corps, hd
+
+    def test_page_et_etat(self):
+        statut, corps, h = self.requete("/")
+        self.assertEqual(statut, 200)
+        nonce = re.search(r'<script nonce="([^"]+)"', corps).group(1)
+        self.assertIn(f"'nonce-{nonce}'", h["Content-Security-Policy"])
+        _, etat, _ = self.requete("/api/etat")
+        self.assertIn("@partenaire.fr", [e["valeur"] for e in etat["liste_blanche"]])
+        attente = {e["adresse"]: e for e in etat["en_attente"]}
+        self.assertEqual(set(attente), {"jean@fournisseur.fr", "paul@fournisseur.fr", "x@gmail.com"})
+        self.assertTrue(attente["jean@fournisseur.fr"]["defi_le"])
+        self.assertEqual(attente["jean@fournisseur.fr"]["sujet"], "Devis 1")
+
+    def test_autoriser_un_domaine_remet_les_mails(self):
+        statut, r, _ = self.requete("/api/autoriser", "Fournisseur.FR")
+        self.assertEqual(statut, 200, r)
+        self.assertIn("de 2 expéditeur(s) sont remis", r["message"])
+        self.assertEqual(sorted(self.serveur.sujets("INBOX")), ["Devis 1", "Devis 2"])
+        self.assertEqual(self.serveur.sujets("En attente"), ["Bonjour"])
+        self.assertEqual(self.base.pourquoi_autorise("jean@fournisseur.fr"), ("@fournisseur.fr", "manuel"))
+        self.assertIsNone(self.base.defi("jean@fournisseur.fr"), "défi en cours annulé")
+        _, etat, _ = self.requete("/api/etat")
+        self.assertEqual([e["adresse"] for e in etat["en_attente"]], ["x@gmail.com"])
+
+    def test_refus(self):
+        self.assertEqual(self.requete("/api/autoriser", "pas une adresse")[0], 400)
+        statut, r, _ = self.requete("/api/autoriser", "gmail.com")
+        self.assertEqual(statut, 400, "pas de domaine de messagerie grand public")
+        self.assertIn("grand public", r["erreur"])
+        self.assertEqual(self.requete("/api/autoriser", "x@gmail.com")[0], 200, "l'adresse précise, oui")
+        self.assertEqual(self.requete("/api/retirer", "@partenaire.fr")[0], 409, "vient de la configuration")
+        self.assertEqual(self.requete("/api/retirer", "x@gmail.com")[0], 200)
+        self.assertFalse(self.base.est_autorise("x@gmail.com"))
+        self.assertEqual(self.requete("/api/retirer", "x@gmail.com")[0], 404)
+        # Sans l'en-tête personnalisé (formulaire d'un autre site) : refusé
+        statut, _, _ = self.requete("/api/autoriser", "a@b.fr", {"X-FiltreMail": "autre"})
+        self.assertEqual(statut, 400)
+        self.assertFalse(self.base.est_autorise("a@b.fr"))
+
+    def test_hors_ingress_refuse(self):
+        racine = self.demarrer({"172.30.32.2"})
+        self.assertEqual(self.requete("/", racine=racine)[0], 403)
+        self.assertEqual(self.requete("/api/autoriser", "a@b.fr", racine=racine)[0], 403)
+        self.assertFalse(self.base.est_autorise("a@b.fr"))
+
+
 class TestIdle(AvecFauxServeur):
     def test_nouveau_mail_signale(self):
         c = self.cycle()   # premier passage : mémorise le dernier mail traité

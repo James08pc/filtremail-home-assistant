@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0
+
+- Page d'administration dans la barre latérale de Home Assistant (Ingress) : liste blanche (recherche, ajout, retrait) et expéditeurs en attente à autoriser en un clic, avec remise immédiate de leurs mails.
+- Autoriser un domaine de messagerie grand public (gmail.com, orange.fr…) est refusé.
+
 ## 1.5.0
 
 - Le mail de confirmation envoyé aux inconnus est mis en page en HTML (bouton « Confirmer mon adresse », mot de secours encadré). La version texte reste incluse pour les messageries sans HTML.

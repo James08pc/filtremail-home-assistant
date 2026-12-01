@@ -43,6 +43,22 @@ Au démarrage, le **Journal** affiche toute la liste blanche avec l'origine de c
 
 La liste blanche apprise (réponses aux défis, mails envoyés, approbations manuelles) est enregistrée dans `/data/filtre_mail.db`. Elle est incluse dans les sauvegardes de Home Assistant.
 
+## Page d'administration
+
+Le panneau **FiltreMail** de la barre latérale (ou le bouton **Ouvrir l'interface web**
+de l'app) permet, depuis n'importe quel navigateur connecté à Home Assistant :
+
+- **Liste blanche** : rechercher, ajouter une adresse ou un domaine, retirer une entrée.
+  Les entrées venant de la configuration se retirent dans la configuration.
+- **En attente** : voir les expéditeurs retenus et les **autoriser** en un clic ;
+  leurs mails reviennent aussitôt dans la boîte de réception.
+
+Autoriser tout un domaine de messagerie grand public (gmail.com, orange.fr…) est refusé :
+cela laisserait passer n'importe qui.
+
+La page passe uniquement par Home Assistant (Ingress) : elle exige votre connexion
+Home Assistant et n'est jamais exposée sur Internet.
+
 ## Page de validation
 
 Avec `url_publique`, le défi contient un lien unique. La page demande de recopier des
@@ -68,3 +84,29 @@ accessible depuis Internet avec l'app **NGINX Home Assistant SSL proxy** :
    ```
 
 3. Redémarrez NGINX, puis mettez `url_publique` à `https://votre-domaine/filtremail`.
+
+**Variante plus discrète** : un domaine dédié qui ne sert que la page de validation
+(jamais Home Assistant). Ajoutez-le aux domaines de l'app Duck DNS (même compte), puis
+créez `/share/nginx_proxy/filtremail.conf` (option `servers: nginx_proxy/*.conf`) :
+
+```nginx
+server {
+    server_name verif.exemple.duckdns.org;
+    listen 443 ssl;
+    http2 on;
+    ssl_certificate /ssl/fullchain.pem;
+    ssl_certificate_key /ssl/privkey.pem;
+    client_max_body_size 8k;
+    location / {
+        resolver 172.30.32.3 valid=30s;
+        set $filtremail http://4b151065-filtremail:8099;
+        proxy_pass $filtremail;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        limit_except GET HEAD POST { deny all; }
+    }
+}
+```
+
+`url_publique` vaut alors `https://verif.exemple.duckdns.org` (ajoutez `:port` si votre box
+redirige un autre port que 443).

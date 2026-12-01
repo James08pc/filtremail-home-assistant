@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -165,6 +165,7 @@ DEFAUTS = {
     "retirer_de_la_liste_blanche": [],
     "url_publique": "",       # ex. https://mondomaine.duckdns.org/filtremail : active le lien de validation
     "port_web": 8099,
+    "port_admin": 8100,    # page d'administration (Ingress de Home Assistant uniquement)
 }
 
 ORIGINES = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
@@ -1040,6 +1041,11 @@ def main(argv=None):
             log.info("page de validation non démarrée en simulation (les défis contiendront quand même le lien)")
         else:
             demarrer_page_validation(cfg, donnees, mes_adresses)
+    if not a.une_fois and cfg.get("admin", True):
+        try:
+            demarrer_page_admin(cfg, donnees, mes_adresses)
+        except OSError as e:
+            log.error("page d'administration non démarrée : %s", e)
     fils = [threading.Thread(target=boucle_compte, name=c["adresse"], daemon=True,
                              args=(c, cfg, donnees / "filtre_mail.db", mes_adresses, a.une_fois))
             for c in cfg["comptes"]]
@@ -1053,6 +1059,60 @@ def main(argv=None):
         log.info("arrêt demandé")
 
 
+def correspond(adresse: str, valeur: str) -> bool:
+    """L'entrée de liste blanche « valeur » (adresse ou @domaine) couvre-t-elle cette adresse ?"""
+    if not valeur.startswith("@"):
+        return adresse == valeur
+    dom = domaine_de(adresse)
+    return dom == valeur[1:] or dom.endswith("." + valeur[1:])
+
+
+def autoriser_et_liberer(cfg: dict, chemin_db: Path, mes_adresses: set[str], valeur: str, source: str) -> int:
+    """Ajoute une adresse ou un @domaine à la liste blanche, puis remet dans la boîte de
+    réception les mails en attente qu'elle couvre. Renvoie le nombre d'expéditeurs remis."""
+    par_nom = {(c.get("nom") or c["adresse"].lower()): c for c in cfg["comptes"]}
+    base = Base(chemin_db)
+    try:
+        base.autoriser(valeur, source)
+        a_remettre = [(a, c) for a, c in
+                      base.db.execute("SELECT DISTINCT adresse, compte FROM quarantaine").fetchall()
+                      if correspond(a, valeur)]
+        for adresse, _ in a_remettre:
+            base.supprimer_defi(adresse)
+        if not valeur.startswith("@"):
+            base.supprimer_defi(valeur)
+        remis = 0
+        for nom_compte in sorted({c for _, c in a_remettre}):
+            cfg_compte = par_nom.get(nom_compte)
+            if not cfg_compte:
+                continue
+            c = Compte(cfg_compte, cfg, base, mes_adresses)
+            try:
+                c.connecter()
+                for adresse, compte in a_remettre:
+                    if compte == nom_compte:
+                        c.liberer(adresse)
+                        remis += 1
+            except Exception as e:
+                log.error("[%s] remise des mails de %s impossible : %s", nom_compte, valeur, e)
+            finally:
+                c.fermer()
+        return remis
+    finally:
+        base.db.close()
+
+
+def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
+                        hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
+    """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
+    import admin_web
+    chemin_db = donnees / "filtre_mail.db"
+    admin = admin_web.Admin(lambda: Base(chemin_db),
+                            lambda v: autoriser_et_liberer(cfg, chemin_db, mes_adresses, v, "manuel"),
+                            ORIGINES)
+    return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
+
+
 def demarrer_page_validation(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None):
     """Démarre la page web de validation (lien envoyé dans les défis)."""
     import validation_web
@@ -1060,23 +1120,8 @@ def demarrer_page_validation(cfg: dict, donnees: Path, mes_adresses: set[str], p
     par_nom = {(c.get("nom") or c["adresse"].lower()): c for c in cfg["comptes"]}
 
     def valider(adresse: str, nom_compte: str):
-        base = Base(chemin_db)
-        try:
-            base.autoriser(adresse, "lien")
-            base.supprimer_defi(adresse)
-            log.info("[%s] VALIDÉ  %s par le lien", nom_compte, adresse)
-            cfg_compte = par_nom.get(nom_compte)
-            if cfg_compte:   # ses mails en attente reviennent dans la boîte de réception
-                c = Compte(cfg_compte, cfg, base, mes_adresses)
-                try:
-                    c.connecter()
-                    c.liberer(adresse)
-                except Exception as e:
-                    log.error("[%s] remise des mails de %s impossible : %s", nom_compte, adresse, e)
-                finally:
-                    c.fermer()
-        finally:
-            base.db.close()
+        log.info("[%s] VALIDÉ  %s par le lien", nom_compte, adresse)
+        autoriser_et_liberer(cfg, chemin_db, mes_adresses, adresse, "lien")
 
     validation = validation_web.Validation(
         donnees, lambda: Base(chemin_db),
