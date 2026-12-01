@@ -259,7 +259,7 @@ class TestFiltre(AvecFauxServeur):
 class TestRetraits(AvecFauxServeur):
     def lancer(self, **options):
         import json
-        cfg = {"comptes": [{"adresse": MOI, "mot_de_passe": "x"}], **options}
+        cfg = {"comptes": [{"adresse": MOI, "mot_de_passe": "x", "fournisseur": "ionos"}], **options}
         chemin = Path(self.tmp.name) / "config.json"
         chemin.write_text(json.dumps(cfg), encoding="utf-8")
         try:
@@ -529,6 +529,38 @@ class TestOutils(unittest.TestCase):
                                                          lien="https://a.duckdns.org/filtremail/v/" + "0f" * 16))
         for mot in fm.MOTS:
             self.assertIsNone(re.search(rf"\b{mot}\b", texte), mot)
+
+    def test_fournisseurs(self):
+        def compte(**k):
+            c = {"adresse": "x@exemple.fr", "mot_de_passe": "p", **k}
+            return c, fm.appliquer_fournisseur(c)
+        c, err = compte(adresse="Jean@Orange.fr")                      # deviné d'après l'adresse
+        self.assertIsNone(err)
+        self.assertEqual((c["imap_serveur"], c["smtp_serveur"], c["smtp_port"]),
+                         ("imap.orange.fr", "smtp.orange.fr", 465))
+        c, err = compte(fournisseur="ionos")                            # domaine d'entreprise
+        self.assertEqual((err, c["imap_serveur"]), (None, "imap.ionos.fr"))
+        c, err = compte(adresse="a@icloud.com", fournisseur="auto")
+        self.assertEqual((c["smtp_serveur"], c["smtp_port"]), ("smtp.mail.me.com", 587))
+        c, err = compte(fournisseur="gmail", imap_serveur="imap.perso.fr")  # saisie manuelle prioritaire
+        self.assertEqual((c["imap_serveur"], c["smtp_serveur"]), ("imap.perso.fr", "smtp.gmail.com"))
+        c, err = compte(imap_serveur="imap.x.fr", smtp_serveur="smtp.x.fr", fournisseur="autre")
+        self.assertEqual((err, c["imap_port"], c["smtp_port"]), (None, 993, 465))
+        self.assertIn("fournisseur inconnu", compte()[1])
+        self.assertIn("Bridge", compte(adresse="a@proton.me")[1])
+        self.assertIn("mot de passe d'application", fm.conseil_connexion({"fournisseur": "gmail"}))
+
+    def test_compte_incomplet_ignore(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"comptes": [
+                {"nom": "Bon", "adresse": "a@free.fr", "mot_de_passe": "x", "imap_port": 0, "smtp_serveur": ""},
+                {"nom": "Inconnu", "adresse": "b@societe.fr", "mot_de_passe": "x"}]}), encoding="utf-8")
+            cfg = fm.charger_config(p)
+            self.assertEqual([c["nom"] for c in cfg["comptes"]], ["Bon"])
+            self.assertEqual(cfg["comptes"][0]["smtp_serveur"], "smtp.free.fr", "champ vide = préréglage")
+            self.assertIn("Inconnu", cfg["_avertissements"][0])
 
     def test_version_html(self):
         lien = "https://a.duckdns.org/filtremail/v/" + "0f" * 16

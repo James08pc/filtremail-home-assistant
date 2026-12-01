@@ -1,0 +1,60 @@
+configuration:
+  simulation:
+    name: Simulation
+    description: N'envoie rien et ne déplace rien, affiche seulement les décisions dans le journal.
+  idle:
+    name: Réception instantanée (IDLE)
+    description: Le serveur prévient dès qu'un mail arrive. Sinon, vérification à intervalle fixe.
+  intervalle_secondes:
+    name: Intervalle de vérification (secondes)
+  jours_conservation:
+    name: Jours de conservation
+    description: Durée pendant laquelle un mail non validé reste en attente avant la corbeille.
+  jours_avant_renvoi_defi:
+    name: Jours avant de renvoyer un défi
+    description: Un même expéditeur ne reçoit pas de nouveau mail de confirmation avant ce délai.
+  max_defis_par_heure:
+    name: Défis maximum par heure
+  dossier_quarantaine:
+    name: Dossier d'attente
+  liste_blanche_domaines:
+    name: Domaines toujours autorisés
+    description: Exemple impots.gouv.fr (sans @).
+  liste_blanche_adresses:
+    name: Adresses toujours autorisées
+  liste_noire:
+    name: Liste noire
+    description: Adresses ou domaines toujours mis en attente, sans défi.
+  retirer_de_la_liste_blanche:
+    name: Retirer de la liste blanche
+    description: Plus simple depuis le panneau FiltreMail de la barre latérale.
+  url_publique:
+    name: Adresse publique de la page de validation
+    description: Exemple https://verif.exemple.duckdns.org:8124 — vide pour n'utiliser que le mot à renvoyer.
+  comptes:
+    name: Boîtes mail
+    description: >-
+      Choisissez le fournisseur : les serveurs sont remplis automatiquement (laissez-les vides).
+      « auto » le devine d'après l'adresse (gmail.com, orange.fr, free.fr…) ; pour un domaine
+      d'entreprise, choisissez l'hébergeur (ionos). « autre » : saisissez les serveurs IMAP et SMTP.
+      Gmail, Yahoo et iCloud demandent un mot de passe d'application.
+    fields:
+      nom:
+        name: Nom
+      adresse:
+        name: Adresse mail
+      mot_de_passe:
+        name: Mot de passe
+      fournisseur:
+        name: Fournisseur
+      imap_serveur:
+        name: Serveur IMAP (si « autre »)
+      imap_port:
+        name: Port IMAP
+      smtp_serveur:
+        name: Serveur SMTP (si « autre »)
+      smtp_port:
+        name: Port SMTP
+      alias:
+        name: Alias
+        description: Autres adresses de cette boîte, séparées par des virgules.

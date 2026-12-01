@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.7.0"
+version: "1.8.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -37,10 +37,7 @@ options:
     - nom: "Principal"
       adresse: "vous@votredomaine.fr"
       mot_de_passe: ""
-      imap_serveur: "imap.ionos.fr"
-      imap_port: 993
-      smtp_serveur: "smtp.ionos.fr"
-      smtp_port: 465
+      fournisseur: "ionos"
       alias: ""
 schema:
   simulation: bool
@@ -63,8 +60,9 @@ schema:
     - nom: str
       adresse: email
       mot_de_passe: password
-      imap_serveur: str
-      imap_port: port
-      smtp_serveur: str
-      smtp_port: port
+      fournisseur: list(auto|ionos|orange|gmail|free|sfr|laposte|bbox|yahoo|icloud|outlook|gmx|autre)?
+      imap_serveur: str?
+      imap_port: port?
+      smtp_serveur: str?
+      smtp_port: port?
       alias: str?

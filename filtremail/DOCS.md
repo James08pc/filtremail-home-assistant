@@ -35,9 +35,35 @@ Au premier lancement, les mails déjà présents ne sont pas touchés.
 | `liste_noire` | Adresses ou domaines toujours isolés, sans défi. |
 | `url_publique` | Adresse publique de la page de validation, ex. `https://mondomaine.duckdns.org/filtremail`. Vide : défi par mot uniquement. Voir « Page de validation ». |
 | `retirer_de_la_liste_blanche` | Adresses (ou domaines, ex. `gmail.com`) à retirer de la liste blanche apprise. Le retrait est fait une fois au redémarrage ; l'adresse peut ensuite être revalidée normalement (défi, nouvel envoi). |
+| `comptes[].fournisseur` | Remplit les serveurs IMAP/SMTP tout seuls (voir ci-dessous). |
+| `comptes[].imap_serveur` … `smtp_port` | À laisser vides avec un fournisseur ; à remplir avec `autre`. S'ils sont remplis, ils sont prioritaires. |
 | `comptes[].alias` | Vos autres adresses qui arrivent dans la même boîte, séparées par des virgules. |
 
-Les serveurs IONOS sont `imap.ionos.fr` (993) et `smtp.ionos.fr` (465). L'identifiant est l'adresse complète.
+### Fournisseurs préréglés
+
+Pour ajouter une boîte : **Ajouter**, puis le nom, l'adresse, le mot de passe et le fournisseur.
+Avec `auto` (ou sans fournisseur), il est deviné d'après l'adresse (`@gmail.com`, `@orange.fr`,
+`@wanadoo.fr`, `@free.fr`, `@sfr.fr`, `@neuf.fr`, `@laposte.net`, `@yahoo.fr`, `@icloud.com`,
+`@hotmail.fr`, `@outlook.fr`, `@bbox.fr`, `@gmx.fr`…). Pour une adresse à votre nom de domaine,
+choisissez l'hébergeur, par exemple `ionos`.
+
+| Fournisseur | IMAP | SMTP | À savoir |
+|---|---|---|---|
+| `ionos` | imap.ionos.fr:993 | smtp.ionos.fr:465 | Identifiant = adresse complète |
+| `orange` | imap.orange.fr:993 | smtp.orange.fr:465 | Mot de passe de la messagerie |
+| `gmail` | imap.gmail.com:993 | smtp.gmail.com:465 | **Mot de passe d'application** obligatoire |
+| `free` | imap.free.fr:993 | smtp.free.fr:465 | Activer IMAP dans la messagerie Free |
+| `sfr` | imap.sfr.fr:993 | smtp.sfr.fr:465 | |
+| `laposte` | imap.laposte.net:993 | smtp.laposte.net:465 | Autoriser les logiciels de messagerie |
+| `bbox` | imap4.bbox.fr:993 | smtp.bbox.fr:587 | |
+| `yahoo` | imap.mail.yahoo.com:993 | smtp.mail.yahoo.com:465 | **Mot de passe d'application** obligatoire |
+| `icloud` | imap.mail.me.com:993 | smtp.mail.me.com:587 | **Mot de passe pour app** obligatoire |
+| `outlook` | outlook.office365.com:993 | smtp-mail.outlook.com:587 | Microsoft impose souvent OAuth (non géré) |
+| `gmx` | imap.gmx.net:993 | mail.gmx.net:587 | Activer IMAP dans la messagerie |
+
+Proton Mail n'est pas pris en charge (pas d'IMAP sans Proton Mail Bridge). Une boîte mal
+renseignée est ignorée avec un message dans le **Journal**, les autres continuent de fonctionner.
+En cas de mot de passe refusé, le journal rappelle la marche à suivre propre au fournisseur.
 
 Au démarrage, le **Journal** affiche toute la liste blanche avec l'origine de chaque entrée.
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.0
+
+- Fournisseurs préréglés pour les boîtes (IONOS, Orange, Gmail, Free, SFR, La Poste, Bbox, Yahoo, iCloud, Outlook, GMX) : choisir le fournisseur suffit, ou « auto » pour le deviner d'après l'adresse. Les serveurs saisis à la main restent prioritaires.
+- Une boîte mal renseignée est ignorée (message dans le journal) sans arrêter les autres.
+- Mot de passe refusé : le journal rappelle la démarche du fournisseur (mot de passe d'application pour Gmail, Yahoo, iCloud…).
+- Formulaire de configuration traduit en français.
+
 ## 1.7.0
 
 - Page d'administration, onglet « En attente » : bouton « Renvoyer le défi » qui envoie tout de suite un nouveau mail de confirmation (même mot, même lien), sans attendre `jours_avant_renvoi_defi`.

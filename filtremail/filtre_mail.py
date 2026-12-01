@@ -43,7 +43,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -910,6 +910,80 @@ class Compte:
 # Programme principal
 # --------------------------------------------------------------------------------------
 
+# Préréglages des fournisseurs : (serveur IMAP, port, serveur SMTP, port, conseil si la connexion est refusée)
+# Port SMTP 465 = SSL direct ; 587 = STARTTLS.
+FOURNISSEURS = {
+    "ionos": ("imap.ionos.fr", 993, "smtp.ionos.fr", 465,
+              "IONOS : l'identifiant est l'adresse complète, avec le mot de passe de la boîte."),
+    "orange": ("imap.orange.fr", 993, "smtp.orange.fr", 465,
+               "Orange : utilisez le mot de passe de la messagerie Orange (pas celui de l'espace client "
+               "s'il est différent)."),
+    "gmail": ("imap.gmail.com", 993, "smtp.gmail.com", 465,
+              "Gmail refuse le mot de passe habituel : activez la validation en deux étapes, puis créez "
+              "un « mot de passe d'application » sur myaccount.google.com/apppasswords."),
+    "free": ("imap.free.fr", 993, "smtp.free.fr", 465,
+             "Free : vérifiez que l'accès IMAP est activé dans les paramètres de la messagerie Free."),
+    "sfr": ("imap.sfr.fr", 993, "smtp.sfr.fr", 465,
+            "SFR : utilisez le mot de passe de la messagerie SFR."),
+    "laposte": ("imap.laposte.net", 993, "smtp.laposte.net", 465,
+                "La Poste : autorisez les logiciels de messagerie (IMAP) dans les paramètres du compte."),
+    "yahoo": ("imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465,
+              "Yahoo refuse le mot de passe habituel : créez un « mot de passe d'application » "
+              "dans la sécurité du compte."),
+    "icloud": ("imap.mail.me.com", 993, "smtp.mail.me.com", 587,
+               "iCloud refuse le mot de passe habituel : créez un « mot de passe pour app » sur "
+               "account.apple.com."),
+    "outlook": ("outlook.office365.com", 993, "smtp-mail.outlook.com", 587,
+                "Outlook / Hotmail : Microsoft impose de plus en plus une connexion OAuth, que FiltreMail "
+                "ne gère pas. Essayez un mot de passe d'application (validation en deux étapes activée)."),
+    "bbox": ("imap4.bbox.fr", 993, "smtp.bbox.fr", 587,
+             "Bbox : utilisez le mot de passe de la messagerie Bouygues Telecom."),
+    "gmx": ("imap.gmx.net", 993, "mail.gmx.net", 587,
+            "GMX : activez l'accès POP3/IMAP dans les paramètres de la messagerie."),
+}
+DOMAINES_FOURNISSEURS = {
+    "gmail.com": "gmail", "googlemail.com": "gmail",
+    "orange.fr": "orange", "wanadoo.fr": "orange",
+    "free.fr": "free",
+    "sfr.fr": "sfr", "neuf.fr": "sfr", "cegetel.net": "sfr", "club-internet.fr": "sfr",
+    "laposte.net": "laposte",
+    "yahoo.fr": "yahoo", "yahoo.com": "yahoo", "ymail.com": "yahoo",
+    "icloud.com": "icloud", "me.com": "icloud", "mac.com": "icloud",
+    "outlook.fr": "outlook", "outlook.com": "outlook", "hotmail.fr": "outlook", "hotmail.com": "outlook",
+    "live.fr": "outlook", "live.com": "outlook", "msn.com": "outlook",
+    "bbox.fr": "bbox",
+    "gmx.fr": "gmx", "gmx.com": "gmx", "gmx.net": "gmx", "gmx.de": "gmx",
+}
+
+
+def appliquer_fournisseur(c: dict) -> str | None:
+    """Complète les serveurs d'un compte d'après son fournisseur (choisi, ou deviné d'après
+    l'adresse). Les serveurs saisis à la main restent prioritaires. Renvoie une erreur ou None."""
+    choix = (c.get("fournisseur") or "auto").strip().lower()
+    dom = domaine_de(c["adresse"].lower())
+    if dom in ("proton.me", "protonmail.com", "pm.me"):
+        return "Proton Mail n'offre pas d'accès IMAP direct (il faut Proton Mail Bridge, non pris en charge)."
+    if choix == "auto":
+        choix = DOMAINES_FOURNISSEURS.get(dom, "")
+    pre = FOURNISSEURS.get(choix)
+    if pre:
+        c["fournisseur"] = choix
+        for cle, val in zip(("imap_serveur", "imap_port", "smtp_serveur", "smtp_port"), pre[:4]):
+            if not c.get(cle):
+                c[cle] = val
+    if not c.get("imap_serveur") or not c.get("smtp_serveur"):
+        return (f"fournisseur inconnu pour {dom} : choisissez-le dans « fournisseur » "
+                "(ionos pour un domaine hébergé chez IONOS), ou remplissez les serveurs IMAP et SMTP.")
+    c.setdefault("imap_port", 993)
+    c.setdefault("smtp_port", 465)
+    return None
+
+
+def conseil_connexion(cfg_compte: dict) -> str | None:
+    pre = FOURNISSEURS.get(cfg_compte.get("fournisseur") or "")
+    return pre[4] if pre else None
+
+
 def charger_config(chemin: Path) -> dict:
     with open(chemin, encoding="utf-8") as f:
         cfg = json.load(f)
@@ -917,13 +991,28 @@ def charger_config(chemin: Path) -> dict:
         cfg.setdefault(k, v)
     if not cfg.get("comptes"):
         raise SystemExit("La configuration ne contient aucun compte (« comptes »).")
+    cfg["_avertissements"] = []
+    valides = []
     for c in cfg["comptes"]:
+        nom = c.get("nom") or c.get("adresse") or "?"
         if not c.get("adresse") or not c.get("mot_de_passe"):
-            raise SystemExit(f"Compte « {c.get('nom') or c.get('adresse') or '?'} » : "
-                             "l'adresse et le mot de passe sont obligatoires.")
+            cfg["_avertissements"].append(f"compte « {nom} » ignoré : l'adresse et le mot de passe sont obligatoires.")
+            continue
+        # Les champs vides du formulaire arrivent parfois comme "" ou 0
+        for cle in ("imap_serveur", "imap_port", "smtp_serveur", "smtp_port", "fournisseur"):
+            if not c.get(cle):
+                c.pop(cle, None)
+        erreur = appliquer_fournisseur(c)
+        if erreur:
+            cfg["_avertissements"].append(f"compte « {nom} » ignoré : {erreur}")
+            continue
         # Home Assistant fournit les alias sous forme de texte « a@x.fr, b@y.fr »
         if isinstance(c.get("alias"), str):
             c["alias"] = [a.strip() for a in c["alias"].split(",") if a.strip()]
+        valides.append(c)
+    if not valides:
+        raise SystemExit("Aucun compte utilisable :\n  " + "\n  ".join(cfg["_avertissements"]))
+    cfg["comptes"] = valides
     for cle in ("liste_blanche_domaines", "liste_blanche_adresses", "liste_noire", "retirer_de_la_liste_blanche"):
         cfg[cle] = [v.strip() for v in cfg.get(cle) or [] if v and v.strip()]
     return cfg
@@ -964,6 +1053,11 @@ def main(argv=None):
     donnees = a.donnees or a.config.resolve().parent
     donnees.mkdir(parents=True, exist_ok=True)
     configurer_journal(donnees, a.verbeux)
+    for avertissement in cfg["_avertissements"]:
+        log.error(avertissement)
+    for c in cfg["comptes"]:
+        log.info("[%s] %s : IMAP %s:%s, SMTP %s:%s", c.get("nom") or c["adresse"], c.get("fournisseur") or "serveurs saisis",
+                 c["imap_serveur"], c["imap_port"], c["smtp_serveur"], c["smtp_port"])
     base = Base(donnees / "filtre_mail.db")
 
     depuis_config = {v.lower() for v in cfg["liste_blanche_adresses"]} | \
@@ -1169,6 +1263,11 @@ def _boucle(c: "Compte", base: Base, cfg: dict, une_fois: bool):
         except Exception as e:
             echecs += 1
             log.error("[%s] cycle interrompu : %s", c.nom, e)
+            texte = str(e).upper()
+            if echecs == 1 and isinstance(e, (imaplib.IMAP4.error, smtplib.SMTPAuthenticationError)) and \
+                    any(m in texte for m in ("AUTH", "LOGIN", "CREDENTIALS", "PASSWORD", "535")):
+                log.error("[%s] connexion refusée : vérifiez l'adresse et le mot de passe. %s",
+                          c.nom, conseil_connexion(c.cfg) or "")
             c.fermer()
         base.purger(int(cfg["jours_conservation"]))
         if une_fois:
