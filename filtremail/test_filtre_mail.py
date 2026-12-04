@@ -127,7 +127,8 @@ class FauxIMAP:
         cmd = cmd.upper()
         if cmd == "SEARCH":
             crit = [a for a in args if a is not None]
-            res = list(boite)
+            res = [m for m in boite if not m.get("supprime")] if "UNDELETED" in crit else list(boite)
+            boite = res
             if crit[0].startswith("UID "):
                 debut = int(crit[0][4:].split(":")[0])
                 res = [m for m in boite if m["uid"] >= debut] or boite[-1:]
@@ -155,6 +156,10 @@ class FauxIMAP:
                 self.s.ajouter(dest, m["brut"], m["date"], m.get("lu", False))
             return "OK", [b""]
         if cmd == "STORE":
+            if "Deleted" in args[2]:
+                for m in boite:
+                    if m["uid"] in self._ens(args[0]):
+                        m["supprime"] = args[1].startswith("+")
             if "Seen" in args[2]:
                 for m in boite:
                     if m["uid"] in self._ens(args[0]):
@@ -307,6 +312,22 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(sorted(s.sujets("INBOX")), ["Commande", "Plans", "Plans v2"])
         self.assertIsNone(self.base.defi("archi@cabinet.fr"))
         self.assertNotIn("Archive 2025", s.sujets("Corbeille"))
+
+    def test_deplacement_par_copie_sans_doublon(self):
+        # Foxmail / Thunderbird déplacent parfois en copiant puis en marquant l'original « supprimé »,
+        # sans l'effacer tout de suite. L'original ne doit pas revenir en double.
+        s = self.serveur
+        self.cycle()
+        s.ajouter("INBOX", fabriquer("client@neuf.fr", "Devis 1"))
+        s.ajouter("INBOX", fabriquer("client@neuf.fr", "Devis 2"))
+        self.cycle()
+        self.assertEqual(sorted(s.sujets("En attente")), ["Devis 1", "Devis 2"])
+        original = s.dossiers["En attente"][0]
+        s.ajouter("INBOX", original["brut"])
+        original["supprime"] = True
+        self.cycle()
+        self.assertEqual(sorted(s.sujets("INBOX")), ["Devis 1", "Devis 2"], "chaque mail une seule fois")
+        self.assertEqual(s.sujets("En attente"), ["Devis 1"], "l'original marqué supprimé n'a pas bougé")
 
     def test_masquer_le_dossier(self):
         s = self.serveur

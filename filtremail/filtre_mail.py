@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -801,7 +801,9 @@ class Compte:
         return int(uv[-1]) if uv and uv[-1] else None
 
     def uids_apres(self, dernier: int) -> list[int]:
-        typ, data = self.imap.uid("SEARCH", None, f"UID {dernier + 1}:*")
+        # UNDELETED : un mail marqué supprimé mais pas encore effacé (déplacement « copie puis
+        # suppression » de Foxmail, Thunderbird…) n'est plus là pour personne.
+        typ, data = self.imap.uid("SEARCH", None, f"UID {dernier + 1}:*", "UNDELETED")
         uids = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
         return sorted(u for u in uids if u > dernier)
 
@@ -1032,7 +1034,9 @@ class Compte:
 
     def _en_attente_de(self, adresse: str) -> list[int]:
         self.selectionner(self.quarantaine)
-        typ, data = self.imap.uid("SEARCH", None, "FROM", f'"{adresse}"')
+        # Sans UNDELETED, l'original d'un mail déjà déplacé à la main (copié, puis marqué supprimé)
+        # serait remis lui aussi dans la boîte de réception : le mail y apparaîtrait en double.
+        typ, data = self.imap.uid("SEARCH", None, "FROM", f'"{adresse}"', "UNDELETED")
         candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
         uids = []
         for uid in candidats:
@@ -1076,7 +1080,7 @@ class Compte:
         mois = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         d = datetime.now() - timedelta(days=jours)
         limite = f"{d.day:02d}-{mois[d.month - 1]}-{d.year}"   # indépendant de la langue du système
-        typ, data = self.imap.uid("SEARCH", None, "BEFORE", limite)
+        typ, data = self.imap.uid("SEARCH", None, "BEFORE", limite, "UNDELETED")
         candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
         # Seuls les mails que FiltreMail a lui-même mis en attente expirent : un mail glissé
         # dans ce dossier par quelqu'un n'est jamais supprimé.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.1
+
+- Doublons : certains logiciels (Foxmail, Thunderbird…) déplacent un mail en le copiant puis en marquant l'original
+  « supprimé », sans l'effacer tout de suite. FiltreMail ignorait cette marque et pouvait remettre l'original dans la
+  boîte de réception, à côté de la copie. Les mails marqués supprimés sont désormais ignorés partout.
+
 ## 1.13.0
 
 - Nouvelle option **`masquer_dossier`** (activée par défaut) : le dossier « En attente » est désabonné, donc masqué
