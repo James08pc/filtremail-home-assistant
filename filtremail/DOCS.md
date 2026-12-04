@@ -10,6 +10,18 @@ L'app trie vos mails : les expéditeurs connus arrivent dans la boîte de récep
 
 Les destinataires de vos mails envoyés passent automatiquement en liste blanche. Pour approuver un expéditeur à la main, **déplacez son mail de « En attente » vers la boîte de réception**, dans Thunderbird ou le webmail.
 
+### Si d'autres personnes consultent la boîte
+
+Le dossier « En attente » peut être ouvert par tout le monde, sans risque pour le tri :
+
+| Ce que fait la personne | Résultat |
+|---|---|
+| Lit un mail en attente | Rien ne change. S'il est libéré plus tard, il revient **non lu**. |
+| Le déplace vers la boîte de réception | L'expéditeur est approuvé, ses autres mails en attente reviennent aussi. |
+| Répond au mail | L'expéditeur est approuvé, ses mails en attente reviennent dans la boîte de réception. |
+| Le supprime | Il part à la corbeille, l'expéditeur n'est pas approuvé. |
+| Glisse un autre mail dans « En attente » | Il n'est jamais supprimé par FiltreMail. |
+
 Au premier lancement, les mails déjà présents ne sont pas touchés.
 
 ## Mise en route

@@ -37,10 +37,10 @@ class FauxServeur:
         self.prefixe = ""             # ex. « INBOX. » : le serveur refuse les dossiers hors de ce préfixe
         self.annonce_namespace = False
 
-    def ajouter(self, dossier, brut, date=None):
+    def ajouter(self, dossier, brut, date=None, lu=False):
         uid = self.prochain
         self.prochain += 1
-        self.dossiers[dossier].append({"uid": uid, "brut": brut, "date": date or datetime.now()})
+        self.dossiers[dossier].append({"uid": uid, "brut": brut, "date": date or datetime.now(), "lu": lu})
         return uid
 
     def sujets(self, dossier):
@@ -145,7 +145,13 @@ class FauxIMAP:
             voulus, dest = self._ens(args[0]), self._nom(args[1])
             for m in [m for m in boite if m["uid"] in voulus]:
                 boite.remove(m)
-                self.s.ajouter(dest, m["brut"], m["date"])
+                self.s.ajouter(dest, m["brut"], m["date"], m.get("lu", False))
+            return "OK", [b""]
+        if cmd == "STORE":
+            if "Seen" in args[2]:
+                for m in boite:
+                    if m["uid"] in self._ens(args[0]):
+                        m["lu"] = args[1].startswith("+")
             return "OK", [b""]
         raise AssertionError(f"commande inattendue {cmd}")
 
@@ -240,8 +246,11 @@ class TestFiltre(AvecFauxServeur):
         self.assertTrue(self.base.est_autorise("no-reply@site.fr"))
         self.assertIn("Alerte", s.sujets("INBOX"))
 
-        # Expiration : un mail vieux de 20 jours part à la corbeille
-        s.ajouter("En attente", fabriquer("vieux@spam.ru", "Vieux"), datetime.now() - timedelta(days=20))
+        # Expiration : un mail mis en attente il y a 20 jours part à la corbeille
+        vieux = fabriquer("vieux@spam.ru", "Vieux")
+        s.ajouter("En attente", vieux, datetime.now() - timedelta(days=20))
+        self.base.mettre_en_quarantaine(MOI, fm.cle_message(email.message_from_bytes(vieux)),
+                                        "vieux@spam.ru", "Vieux")
         self.cycle()
         self.assertEqual(s.sujets("Corbeille"), ["Re: Devis", "Vieux"])
         self.assertEqual(s.sujets("En attente"), ["-50%"])
@@ -261,6 +270,36 @@ class TestFiltre(AvecFauxServeur):
                 self.base.db.execute("DELETE FROM defis")
                 self.base.db.execute("DELETE FROM etat")
                 self.base.db.commit()
+
+    def test_employes_dans_le_dossier_en_attente(self):
+        s = self.serveur
+        self.cycle()
+        s.ajouter("INBOX", fabriquer("client@neuf.fr", "Commande"))
+        self.cycle()
+        self.assertEqual(s.sujets("En attente"), ["Commande"])
+        # Un employé l'ouvre (lu) dans « En attente », puis l'expéditeur valide le lien : il revient NON lu
+        s.dossiers["En attente"][0]["lu"] = True
+        n = fm.autoriser_et_liberer(self.cfg, Path(self.tmp.name) / "t.db", {MOI}, "client@neuf.fr", "lien")
+        self.assertEqual(n, 1)
+        self.assertEqual(s.sujets("INBOX"), ["Commande"])
+        self.assertFalse(s.dossiers["INBOX"][0]["lu"])
+
+        # Un employé y glisse un vieux mail à lui : il n'est jamais supprimé
+        s.ajouter("En attente", fabriquer("fournisseur@bois.fr", "Archive 2025"), datetime.now() - timedelta(days=90))
+        # Un employé répond à un mail resté en attente : l'expéditeur est approuvé, ses mails reviennent
+        s.ajouter("INBOX", fabriquer("archi@cabinet.fr", "Plans"))
+        s.ajouter("INBOX", fabriquer("archi@cabinet.fr", "Plans v2"))
+        self.cycle()
+        self.assertEqual(sorted(s.sujets("En attente")), ["Archive 2025", "Plans", "Plans v2"])
+        s.ajouter("Gesendete Objekte", fabriquer(MOI, "Re: Plans").replace(
+            f"To: {MOI}".encode(), b"To: archi@cabinet.fr"))
+        with self.assertLogs("filtre_mail", "INFO") as journal:
+            self.cycle()
+        self.assertTrue(any("vous lui avez répondu" in l for l in journal.output), journal.output)
+        self.assertEqual(s.sujets("En attente"), ["Archive 2025"])
+        self.assertEqual(sorted(s.sujets("INBOX")), ["Commande", "Plans", "Plans v2"])
+        self.assertIsNone(self.base.defi("archi@cabinet.fr"))
+        self.assertNotIn("Archive 2025", s.sujets("Corbeille"))
 
     def test_usurpation_de_mon_adresse(self):
         s = self.serveur

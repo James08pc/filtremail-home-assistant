@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.12.0
+
+Le dossier « En attente » peut être manipulé sans risque par toute personne qui consulte la boîte :
+
+- **Répondre** à un mail resté en attente approuve l'expéditeur : ses mails reviennent dans la boîte de réception.
+- Un mail **ouvert** dans « En attente » revient **non lu** quand il est libéré, pour ne pas passer inaperçu.
+- Un mail **glissé à la main** dans « En attente » n'est jamais supprimé : seuls les mails que FiltreMail y a mis expirent.
+
 ## 1.11.1
 
 - Serveurs qui coupent l'attente IDLE au bout d'environ une minute (Orange) : FiltreMail mesure le délai, puis relance l'IDLE (DONE / IDLE) avant la coupure, sur la même connexion. Plus d'avertissement toutes les minutes ni de pause de 15 s pendant laquelle un mail attendait.

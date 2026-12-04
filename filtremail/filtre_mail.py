@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -510,14 +510,25 @@ class Base:
         return self.db.execute("SELECT 1 FROM quarantaine WHERE compte=? AND cle=?",
                                (compte, cle)).fetchone() is not None
 
+    def cles_en_quarantaine(self, compte) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT cle FROM quarantaine WHERE compte=?", (compte,))}
+
+    def en_quarantaine_chez(self, compte, adresse) -> bool:
+        return self.db.execute("SELECT 1 FROM quarantaine WHERE compte=? AND adresse=?",
+                               (compte, adresse)).fetchone() is not None
+
     def sortir_de_quarantaine(self, compte, adresse):
         self.db.execute("DELETE FROM quarantaine WHERE compte=? AND adresse=?", (compte, adresse))
         self.db.commit()
 
     def purger(self, jours):
-        limite = (datetime.now(timezone.utc) - timedelta(days=jours + 1)).isoformat()
-        self.db.execute("DELETE FROM quarantaine WHERE recu_le<?", (limite,))
-        self.db.execute("DELETE FROM defis WHERE envoye_le<?", (limite,))
+        maintenant_ = datetime.now(timezone.utc)
+        # La trace d'un mail en attente survit quelques jours à son expiration : sans elle,
+        # FiltreMail ne reconnaîtrait plus ce mail comme le sien et ne le mettrait pas à la corbeille.
+        self.db.execute("DELETE FROM quarantaine WHERE recu_le<?",
+                        ((maintenant_ - timedelta(days=jours + 3)).isoformat(),))
+        self.db.execute("DELETE FROM defis WHERE envoye_le<?",
+                        ((maintenant_ - timedelta(days=jours + 1)).isoformat(),))
         self.db.commit()
 
 
@@ -827,6 +838,7 @@ class Compte:
         dernier = int(self.base.lire(self.nom, "envoyes_dernier_uid", 0))
         uids = self.uids_apres(dernier)
         ajouts = 0
+        nouveaux = set()
         for i in range(0, len(uids), 200):
             lot = uids[i:i + 200]
             typ, data = self.imap.uid("FETCH", ",".join(map(str, lot)),
@@ -842,10 +854,17 @@ class Compte:
                     adr = adr.strip().lower()
                     if "@" in adr and adr not in self.mes_adresses and self.base.autoriser(adr, "envoyé"):
                         ajouts += 1
+                        nouveaux.add(adr)
             self.base.ecrire(self.nom, "envoyes_dernier_uid", lot[-1])
         if ajouts:
             log.info("[%s] %d destinataire(s) ajouté(s) à la liste blanche depuis les mails envoyés",
                      self.nom, ajouts)
+        # Quelqu'un a répondu à un mail resté en attente : ses mails reviennent dans la boîte de réception.
+        for adr in sorted(nouveaux):
+            if self.base.en_quarantaine_chez(self.nom, adr):
+                self.base.supprimer_defi(adr)
+                log.info("[%s] APPROUVÉ (vous lui avez répondu)  %s", self.nom, adr)
+                self.liberer(adr)
 
     def traiter_reception(self):
         uv = self.selectionner("INBOX")
@@ -1023,6 +1042,9 @@ class Compte:
         if not self.quarantaine_existe:
             return
         a_bouger = self._en_attente_de(adresse)
+        if a_bouger and not self.simulation:
+            # Lu par quelqu'un dans « En attente » : il revient non lu, pour ne pas passer inaperçu.
+            self.imap.uid("STORE", ",".join(map(str, a_bouger)), "-FLAGS.SILENT", r"(\Seen)")
         self.deplacer(a_bouger, "INBOX")
         self.base.sortir_de_quarantaine(self.nom, adresse)
         if a_bouger:
@@ -1037,7 +1059,22 @@ class Compte:
         d = datetime.now() - timedelta(days=jours)
         limite = f"{d.day:02d}-{mois[d.month - 1]}-{d.year}"   # indépendant de la langue du système
         typ, data = self.imap.uid("SEARCH", None, "BEFORE", limite)
-        uids = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        candidats = [int(x) for x in (data[0] or b"").split()] if typ == "OK" else []
+        # Seuls les mails que FiltreMail a lui-même mis en attente expirent : un mail glissé
+        # dans ce dossier par quelqu'un n'est jamais supprimé.
+        miens = self.base.cles_en_quarantaine(self.nom)
+        uids = []
+        for i in range(0, len(candidats), 200):
+            lot = candidats[i:i + 200]
+            typ, data = self.imap.uid("FETCH", ",".join(map(str, lot)), "(UID BODY.PEEK[HEADER])")
+            for item in data or []:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    m = re.search(rb"UID (\d+)", item[0])
+                    if m and cle_message(email.message_from_bytes(item[1])) in miens:
+                        uids.append(int(m.group(1)))
+        if len(uids) < len(candidats):
+            log.debug("[%s] %d mail(s) ajouté(s) à la main dans « %s » : jamais supprimés",
+                      self.nom, len(candidats) - len(uids), self.quarantaine)
         if not uids:
             return
         if self.dossier_corbeille:
