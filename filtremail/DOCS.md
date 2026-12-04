@@ -114,6 +114,20 @@ cela laisserait passer n'importe qui.
 La page passe uniquement par Home Assistant (Ingress) : elle exige votre connexion
 Home Assistant et n'est jamais exposée sur Internet.
 
+## Application FiltreMail pour PC
+
+L'application Windows (dossier `application-pc` du dépôt, compilée avec `srcuild.ps1`) ouvre la page
+d'administration dans sa propre fenêtre, sans navigateur ni Home Assistant.
+
+1. Dans le panneau **FiltreMail**, onglet **Application PC**, cliquez sur **Afficher la clé**, puis sur **Copier**.
+2. Lancez **FiltreMail** sur le PC. Indiquez l'adresse de Home Assistant sur le réseau local avec le port 8101
+   (ex. `http://192.168.1.249:8101`) et collez la clé. Elle est enregistrée chiffrée pour votre session Windows.
+
+Le port 8101 n'accepte que le réseau local et Tailscale, jamais Internet (ne le redirigez pas sur votre box).
+Pour changer l'adresse ou la clé, utilisez le raccourci **FiltreMail - paramètres** (ou lancez l'application en
+maintenant Maj). **Nouvelle clé** déconnecte tous les PC. Pour fermer complètement cet accès, désactivez le port
+8101 dans l'onglet *Réseau* de l'app.
+
 ## Page de validation
 
 Avec `url_publique`, le défi contient un lien unique. La page demande de recopier des

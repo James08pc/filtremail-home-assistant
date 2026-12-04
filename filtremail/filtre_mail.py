@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.13.1"
+VERSION = "1.14.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -168,6 +168,7 @@ DEFAUTS = {
     "url_publique": "",       # ex. https://mondomaine.duckdns.org/filtremail : active le lien de validation
     "port_web": 8099,
     "port_admin": 8100,    # page d'administration (Ingress de Home Assistant uniquement)
+    "port_application": 8101,   # application FiltreMail pour PC (réseau local + clé) ; 0 = désactivée
 }
 
 ORIGINES = {"envoyé": "vous lui avez déjà écrit", "config": "liste blanche de la configuration",
@@ -1353,6 +1354,11 @@ def main(argv=None):
             demarrer_page_admin(cfg, donnees, mes_adresses)
         except OSError as e:
             log.error("page d'administration non démarrée : %s", e)
+        if int(cfg.get("port_application") or 0):
+            try:
+                demarrer_application(cfg, donnees, mes_adresses)
+            except OSError as e:
+                log.error("accès de l'application PC non démarré : %s", e)
     fils = [threading.Thread(target=boucle_compte, name=c["adresse"], daemon=True,
                              args=(c, cfg, donnees / "filtre_mail.db", mes_adresses, a.une_fois))
             for c in cfg["comptes"]]
@@ -1526,12 +1532,10 @@ def restaurer_comptes(comptes: list[dict]) -> tuple[list[str], list[str]]:
     return ajoutees, deja
 
 
-def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
-                        hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
-    """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
+def _admin(cfg: dict, donnees: Path, mes_adresses: set[str]):
     import admin_web
     chemin_db = donnees / "filtre_mail.db"
-    admin = admin_web.Admin(lambda: Base(chemin_db),
+    return admin_web.Admin(lambda: Base(chemin_db),
                             lambda v: autoriser_et_liberer(cfg, chemin_db, mes_adresses, v, "manuel"),
                             ORIGINES,
                             lambda a: renvoyer_defi(cfg, chemin_db, mes_adresses, a),
@@ -1539,7 +1543,23 @@ def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: 
                             lambda: {c["adresse"].lower(): c["mot_de_passe"] for c in cfg["comptes"]},
                             restaurer_comptes,
                             lambda v: supprimer_en_attente(cfg, chemin_db, mes_adresses, v))
-    return admin_web.demarrer(admin, cfg["port_admin"] if port is None else port, hote, ips_autorisees)
+
+
+def demarrer_page_admin(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
+                        hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
+    """Démarre la page d'administration (panneau Ingress de Home Assistant)."""
+    import admin_web
+    return admin_web.demarrer(_admin(cfg, donnees, mes_adresses), cfg["port_admin"] if port is None else port,
+                              hote, ips_autorisees, cle_app=admin_web.CleApplication(donnees / "cle_application.txt"))
+
+
+def demarrer_application(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None,
+                         hote: str = "0.0.0.0"):
+    """Démarre l'accès de l'application PC : réseau local uniquement, clé obligatoire."""
+    import admin_web
+    return admin_web.demarrer(_admin(cfg, donnees, mes_adresses),
+                              int(cfg["port_application"]) if port is None else port, hote,
+                              cle_app=admin_web.CleApplication(donnees / "cle_application.txt"), application=True)
 
 
 def demarrer_page_validation(cfg: dict, donnees: Path, mes_adresses: set[str], port: int | None = None):

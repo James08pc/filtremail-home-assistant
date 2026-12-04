@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.13.1"
+version: "1.14.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -17,6 +17,11 @@ ingress: true
 ingress_port: 8100
 panel_icon: mdi:email-check-outline
 panel_title: FiltreMail
+# Application FiltreMail pour PC : réseau local uniquement, protégée par une clé (onglet « Application PC »)
+ports:
+  8101/tcp: 8101
+ports_description:
+  8101/tcp: Application FiltreMail pour PC (réseau local, clé obligatoire)
 options:
   simulation: true
   idle: true

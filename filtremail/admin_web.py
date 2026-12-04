@@ -7,17 +7,27 @@ Servie par Ingress : Home Assistant authentifie l'utilisateur puis relaie les re
 
 Toutes les adresses de la page sont relatives : elle fonctionne derrière le préfixe
 /api/hassio_ingress/<jeton>/ sans le connaître.
+
+Mode « application » (application FiltreMail pour PC) : la même page est servie sur un second port,
+accessible uniquement depuis le réseau local (ou Tailscale) et protégée par une clé affichée dans le
+panneau Ingress. Une fois la clé saisie, un cookie de session (dérivé de la clé) est posé : changer la
+clé déconnecte tous les PC.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
+import ipaddress
 import json
 import logging
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
@@ -39,6 +49,74 @@ MESSAGERIES_PUBLIQUES = {
 }
 SOURCES_APPRISES = {"envoyé", "défi", "lien", "manuel", "import"}
 TABLES = {"blanche": "liste_blanche", "noire": "liste_noire"}
+RESEAU_TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+ICONE = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="2" y="2" width="60" height="60" '
+         b'rx="12" fill="#1d4e89"/><rect x="10" y="17" width="44" height="30" fill="#fff"/><path d="M11 18l21 17 21-17" '
+         b'fill="none" stroke="#1d4e89" stroke-width="3"/><circle cx="49" cy="47" r="12" fill="#10a03c"/>'
+         b'<path d="M43 47l4 4 8-9" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" '
+         b'stroke-linejoin="round"/></svg>')
+ALPHABET_CLE = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # sans 0/O ni 1/I : facile à recopier
+COOKIE = "filtremail_session"
+ESSAIS_MAX = 5                 # mauvaises clés tolérées par adresse IP...
+DUREE_BLOCAGE = 15 * 60        # ...avant blocage pendant 15 minutes
+
+
+def ip_locale(ip: str) -> bool:
+    """Réseau local, machine elle-même ou Tailscale : jamais une adresse d'Internet."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_private or a.is_loopback or (a.version == 4 and a in RESEAU_TAILSCALE)
+
+
+def normaliser_cle(cle: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (cle or "").upper())
+
+
+class CleApplication:
+    """Clé d'accès de l'application PC, conservée dans /data (créée au premier besoin)."""
+
+    def __init__(self, chemin: Path):
+        self.chemin = Path(chemin)
+        self.verrou = threading.Lock()
+
+    @staticmethod
+    def _nouvelle() -> str:
+        brut = "".join(secrets.choice(ALPHABET_CLE) for _ in range(20))   # 100 bits
+        return "-".join(brut[i:i + 5] for i in range(0, 20, 5))
+
+    def _ecrire(self, cle: str):
+        self.chemin.write_text(cle + "\n", encoding="utf-8")
+        try:
+            self.chemin.chmod(0o600)
+        except OSError:
+            pass
+
+    def lire(self) -> str:
+        with self.verrou:
+            try:
+                cle = self.chemin.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                cle = ""
+            if len(normaliser_cle(cle)) < 20:
+                cle = self._nouvelle()
+                self._ecrire(cle)
+            return cle
+
+    def renouveler(self) -> str:
+        with self.verrou:
+            cle = self._nouvelle()
+            self._ecrire(cle)
+            return cle
+
+    def correcte(self, saisie: str) -> bool:
+        return hmac.compare_digest(normaliser_cle(saisie).encode(), normaliser_cle(self.lire()).encode())
+
+    def jeton(self) -> str:
+        return hmac.new(normaliser_cle(self.lire()).encode(), b"filtremail-session", hashlib.sha256).hexdigest()
 
 
 def normaliser_entree(texte: str) -> str | None:
@@ -365,6 +443,7 @@ td.boutons{text-align:right;white-space:nowrap}td.boutons button{margin-left:6px
 #message{min-height:22px;margin:0 0 12px;font-weight:500}
 #message.ok{color:var(--vert)}#message.err{color:var(--rouge)}
 .cache{display:none}
+p.deco{text-align:right;margin:0 0 8px}code{background:var(--accent2);padding:1px 5px;border-radius:4px}
 h2{font-size:1.05rem;margin:4px 0 8px}p.aide{color:var(--doux);margin:0 0 14px;line-height:1.5}
 .bloc{padding:4px 0 18px;border-bottom:1px solid var(--bord);margin-bottom:18px}.bloc:last-child{border:0;margin:0}
 a.action{display:inline-block;text-decoration:none;padding:9px 14px;border-radius:8px;background:var(--accent);
@@ -528,7 +607,7 @@ function afficherAttente() {
     td.colSpan = 4; corps.appendChild(tr);
   }
 }
-const ONGLETS = ["blanche", "noire", "attente", "sauvegarde"];
+const ONGLETS = ["blanche", "noire", "attente", "sauvegarde", "application"].filter(n => $("#o-" + n));
 function onglet(nom) {
   for (const n of ONGLETS) {
     $("#o-" + n).classList.toggle("actif", n === nom);
@@ -590,11 +669,84 @@ $("#f-export").onsubmit = async ev => {
     $("#phrase-export").value = ""; $("#phrase-export2").value = "";
   } catch (e) { message("Erreur pendant l'export.", false); }
 };
+async function cleApplication(nouvelle) {
+  try {
+    const r = await fetch("api/cle", {method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json", "X-FiltreMail": "admin"}, body: JSON.stringify({nouvelle})});
+    const j = await r.json();
+    if (!r.ok) { message(j.erreur || "Clé indisponible.", false); return; }
+    $("#cle").value = j.cle;
+    $("#cle-bloc").classList.remove("cache");
+    if (nouvelle) message("Nouvelle clé créée : les PC déjà connectés devront la saisir.", true);
+  } catch (e) { message("Erreur de communication avec FiltreMail.", false); }
+}
+if ($("#b-cle")) {
+  $("#b-cle").onclick = () => cleApplication(false);
+  $("#b-cle-nouvelle").onclick = () => { if (confirm("Créer une nouvelle clé ?\nLes PC déjà connectés seront déconnectés et devront saisir la nouvelle clé.")) cleApplication(true); };
+  $("#b-cle-copier").onclick = async () => {
+    try { await navigator.clipboard.writeText($("#cle").value); message("Clé copiée.", true); }
+    catch (e) { $("#cle").select(); message("Sélectionnez la clé puis Ctrl+C.", false); }
+  };
+}
+if ($("#b-deconnexion")) $("#b-deconnexion").onclick = async () => {
+  await fetch("deconnexion", {method: "POST", credentials: "same-origin",
+    headers: {"Content-Type": "application/json", "X-FiltreMail": "admin"}, body: "{}"});
+  location.replace("connexion");
+};
 charger();
 """
 
 
-def page_admin(nonce: str) -> bytes:
+BLOC_APPLICATION = """
+<section id="p-application" class="carte cache">
+<div class="bloc"><h2>Gérer FiltreMail depuis un PC, sans Home Assistant</h2>
+<p class="aide">L'application <b>FiltreMail pour Windows</b> ouvre cette page dans sa propre fenêtre.
+Elle fonctionne depuis le <b>réseau local</b> (ou Tailscale), jamais depuis Internet, et demande
+la clé ci-dessous une seule fois par PC. Ne la donnez qu'aux personnes qui gèrent le filtre.</p>
+<div class="outils"><button id="b-cle" class="action" type="button">Afficher la clé</button>
+<button id="b-cle-nouvelle" class="action danger" type="button">Nouvelle clé</button></div>
+<div id="cle-bloc" class="outils cache"><input id="cle" type="text" readonly aria-label="Clé de l'application">
+<button id="b-cle-copier" class="action second" type="button">Copier</button></div>
+<p class="aide">Adresse à indiquer dans l'application : celle de Home Assistant sur le réseau local, port
+<b>8101</b> (par exemple <code>http://192.168.1.249:8101</code>). « Nouvelle clé » déconnecte tous les PC.</p></div>
+</section>"""
+
+
+def page_connexion(nonce: str) -> bytes:
+    return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>FiltreMail</title>
+<link rel="icon" href="icone.svg" type="image/svg+xml">
+<style>{STYLE}</style></head><body>
+<header><h1>FiltreMail</h1><p>Connexion de ce PC</p></header>
+<main><section class="carte" style="max-width:520px;margin:30px auto">
+<h2>Clé de l'application</h2>
+<p class="aide">Elle s'affiche dans Home Assistant : panneau <b>FiltreMail</b>, onglet <b>Application PC</b>.
+Elle n'est demandée qu'une fois sur ce PC.</p>
+<p id="message"></p>
+<form id="f-connexion" class="outils" autocomplete="off">
+<input id="saisie-cle" type="password" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" autofocus>
+<button class="action" type="submit">Se connecter</button></form>
+</section></main>
+<script nonce="{nonce}">
+const $ = s => document.querySelector(s);
+async function connecter(cle) {{
+  const m = $("#message");
+  try {{
+    const r = await fetch("connexion", {{method: "POST", credentials: "same-origin",
+      headers: {{"Content-Type": "application/json", "X-FiltreMail": "admin"}}, body: JSON.stringify({{cle}})}});
+    const j = await r.json();
+    if (r.ok) {{ location.replace("./"); return; }}
+    m.textContent = j.erreur || "Clé refusée."; m.className = "err";
+  }} catch (e) {{ m.textContent = "FiltreMail ne répond pas."; m.className = "err"; }}
+}}
+$("#f-connexion").onsubmit = ev => {{ ev.preventDefault(); connecter($("#saisie-cle").value); }};
+// L'application Windows transmet la clé après « # » : elle ne part jamais dans l'adresse demandée au serveur.
+const h = new URLSearchParams(location.hash.slice(1));
+if (h.get("cle")) {{ const c = h.get("cle"); history.replaceState(null, "", location.pathname); connecter(c); }}
+</script></body></html>""".encode()
+
+
+def page_admin(nonce: str, application: bool = False) -> bytes:
     def liste(nom: str, titre_ajout: str, bouton_ajout: str) -> str:
         return f"""
 <section id="p-{nom}" class="carte{' cache' if nom != 'blanche' else ''}">
@@ -610,13 +762,14 @@ def page_admin(nonce: str) -> bytes:
     jour = datetime.now().strftime("%Y-%m-%d")
     return f"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>FiltreMail</title>
+<link rel="icon" href="icone.svg" type="image/svg+xml">
 <style>{STYLE}</style></head><body>
 <header><h1>FiltreMail</h1><p>Expéditeurs autorisés, bloqués et mails en attente de validation</p></header>
-<main>
+<main>{'<p class="deco"><button id="b-deconnexion" class="action second" type="button">Se déconnecter de ce PC</button></p>' if application else ''}
 <nav><button id="o-blanche" class="actif">Liste blanche<span class="compte" id="nb-blanche">…</span></button>
 <button id="o-noire">Liste noire<span class="compte" id="nb-noire">…</span></button>
 <button id="o-attente">En attente<span class="compte" id="nb-attente">…</span></button>
-<button id="o-sauvegarde">Sauvegarde</button></nav>
+<button id="o-sauvegarde">Sauvegarde</button>{'' if application else '<button id="o-application">Application PC</button>'}</nav>
 <p id="message"></p>
 {liste("blanche", "Autoriser une adresse (nom@exemple.fr) ou un domaine (exemple.fr)", "Ajouter")}
 {liste("noire", "Bloquer une adresse (nom@exemple.fr) ou un domaine (exemple.fr)", "Bloquer")}
@@ -644,11 +797,18 @@ sont recréées avec leur mot de passe (l'app redémarre alors toute seule).</p>
 <input id="phrase-import" type="password" placeholder="Phrase secrète de la sauvegarde (si elle en a une)" autocomplete="off">
 <button class="action" type="submit">Importer</button></form></div>
 </section>
+{'' if application else BLOC_APPLICATION}
 </main>
 <script nonce="{nonce}">const PUBLIQUES = new Set({json.dumps(sorted(MESSAGERIES_PUBLIQUES))});{SCRIPT}</script></body></html>""".encode()
 
 
-def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
+def creer_gestionnaire(admin: Admin, ips_autorisees: set[str], cle_app: CleApplication | None = None,
+                       application: bool = False):
+    """application=False : panneau Ingress (provenance 172.30.32.2 uniquement).
+    application=True : réseau local + clé de l'application (cle_app obligatoire)."""
+    echecs: dict[str, list[float]] = {}
+    verrou_echecs = threading.Lock()
+
     class Gestionnaire(BaseHTTPRequestHandler):
         server_version = "FiltreMail"
         sys_version = ""
@@ -657,14 +817,40 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
             log.debug("admin %s - %s", self.client_address[0], fmt % args)
 
         def autorise(self) -> bool:
-            if self.client_address[0] in ips_autorisees:
+            ip = self.client_address[0]
+            if (ip_locale(ip) if application else ip in ips_autorisees):
                 return True
-            log.warning("administration : accès refusé depuis %s", self.client_address[0])
+            log.warning("administration : accès refusé depuis %s", ip)
             self.envoyer(403, b"Acces refuse", "text/plain; charset=utf-8")
             return False
 
-        def envoyer(self, statut: int, corps: bytes, type_: str, nonce: str = "", fichier: str = ""):
+        def session_valide(self) -> bool:
+            if not application:
+                return True
+            for morceau in (self.headers.get("Cookie") or "").split(";"):
+                nom, _, valeur = morceau.strip().partition("=")
+                if nom == COOKIE and hmac.compare_digest(valeur.encode(), cle_app.jeton().encode()):
+                    return True
+            return False
+
+        def bloque(self) -> bool:
+            with verrou_echecs:
+                e = echecs.get(self.client_address[0])
+                if e and time.monotonic() - e[1] > DUREE_BLOCAGE:
+                    echecs.pop(self.client_address[0], None)
+                    return False
+                return bool(e) and e[0] >= ESSAIS_MAX
+
+        def noter_echec(self):
+            with verrou_echecs:
+                e = echecs.setdefault(self.client_address[0], [0, time.monotonic()])
+                e[0] += 1
+
+        def envoyer(self, statut: int, corps: bytes, type_: str, nonce: str = "", fichier: str = "",
+                    entetes: dict | None = None):
             self.send_response(statut)
+            for k, v in (entetes or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Type", type_)
             self.send_header("Content-Length", str(len(corps)))
             self.send_header("Cache-Control", "no-store")
@@ -680,9 +866,9 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
             if self.command != "HEAD":
                 self.wfile.write(corps)
 
-        def json(self, statut: int, donnees: dict, fichier: str = ""):
+        def json(self, statut: int, donnees: dict, fichier: str = "", entetes: dict | None = None):
             self.envoyer(statut, json.dumps(donnees, ensure_ascii=False, indent=1 if fichier else None).encode(),
-                         "application/json; charset=utf-8", fichier=fichier)
+                         "application/json; charset=utf-8", fichier=fichier, entetes=entetes)
 
         def chemin(self) -> str:
             return "/" + self.path.split("?")[0].strip("/")
@@ -695,9 +881,18 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
                 return
             jour = datetime.now().strftime("%Y-%m-%d")
             try:
+                if self.chemin() == "/icone.svg":
+                    return self.envoyer(200, ICONE, "image/svg+xml")
+                if application and self.chemin() == "/connexion":
+                    nonce = secrets.token_urlsafe(16)
+                    return self.envoyer(200, page_connexion(nonce), "text/html; charset=utf-8", nonce)
+                if not self.session_valide():
+                    if self.chemin() == "/":
+                        return self.envoyer(302, b"", "text/plain; charset=utf-8", entetes={"Location": "connexion"})
+                    return self.json(401, {"erreur": "Connexion requise."})
                 if self.chemin() == "/":
                     nonce = secrets.token_urlsafe(16)
-                    return self.envoyer(200, page_admin(nonce), "text/html; charset=utf-8", nonce)
+                    return self.envoyer(200, page_admin(nonce, application), "text/html; charset=utf-8", nonce)
                 if self.chemin() == "/api/etat":
                     return self.json(200, admin.etat())
                 if self.chemin() == "/api/export":
@@ -728,6 +923,31 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
                 corps = json.loads(brut or b"{}")
                 if not isinstance(corps, dict):
                     return self.json(400, {"erreur": "Requête refusée."})
+                if application and self.chemin() == "/connexion":
+                    if self.bloque():
+                        return self.json(429, {"erreur": "Trop d'essais : réessayez dans 15 minutes."})
+                    if not cle_app.correcte(str(corps.get("cle") or "")):
+                        self.noter_echec()
+                        log.warning("application PC : clé refusée depuis %s", self.client_address[0])
+                        return self.json(403, {"erreur": "Clé incorrecte."})
+                    with verrou_echecs:
+                        echecs.pop(self.client_address[0], None)
+                    log.info("application PC : connexion depuis %s", self.client_address[0])
+                    return self.json(200, {"message": "Connecté."}, entetes={
+                        "Set-Cookie": f"{COOKIE}={cle_app.jeton()}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict"})
+                if application and self.chemin() == "/deconnexion":
+                    return self.json(200, {"message": "Déconnecté."}, entetes={
+                        "Set-Cookie": f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"})
+                if not self.session_valide():
+                    return self.json(401, {"erreur": "Connexion requise."})
+                if self.chemin() == "/api/cle":
+                    # Seulement depuis le panneau Home Assistant : la clé ne s'obtient pas avec la clé
+                    if application or cle_app is None:
+                        return self.json(404, {"erreur": "Action inconnue."})
+                    if corps.get("nouvelle"):
+                        log.info("application PC : nouvelle clé créée, les PC connectés sont déconnectés")
+                        return self.json(200, {"cle": cle_app.renouveler()})
+                    return self.json(200, {"cle": cle_app.lire()})
                 valeur = str(corps.get("valeur", ""))
                 phrase = str(corps.get("phrase") or "")
                 if self.chemin() == "/api/export":
@@ -760,10 +980,19 @@ def creer_gestionnaire(admin: Admin, ips_autorisees: set[str]):
     return Gestionnaire
 
 
-def demarrer(admin: Admin, port: int, hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None):
-    serveur = ThreadingHTTPServer((hote, port), creer_gestionnaire(admin, ips_autorisees or IP_INGRESS))
+def demarrer(admin: Admin, port: int, hote: str = "0.0.0.0", ips_autorisees: set[str] | None = None,
+             cle_app: CleApplication | None = None, application: bool = False):
+    if application and cle_app is None:
+        raise ValueError("le mode application exige une clé")
+    serveur = ThreadingHTTPServer((hote, port), creer_gestionnaire(admin, ips_autorisees or IP_INGRESS,
+                                                                   cle_app, application))
     serveur.daemon_threads = True
-    threading.Thread(target=serveur.serve_forever, name="page-admin", daemon=True).start()
-    log.info("page d'administration en écoute sur le port %d (panneau FiltreMail de Home Assistant)",
-             serveur.server_address[1])
+    threading.Thread(target=serveur.serve_forever, name="page-application" if application else "page-admin",
+                     daemon=True).start()
+    if application:
+        log.info("application PC : en écoute sur le port %d (réseau local uniquement, clé obligatoire)",
+                 serveur.server_address[1])
+    else:
+        log.info("page d'administration en écoute sur le port %d (panneau FiltreMail de Home Assistant)",
+                 serveur.server_address[1])
     return serveur

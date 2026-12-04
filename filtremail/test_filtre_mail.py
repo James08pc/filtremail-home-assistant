@@ -725,6 +725,73 @@ class TestAdmin(AvecFauxServeur):
         self.assertFalse(self.base.est_autorise("a@b.fr"))
 
 
+    def test_application_pc(self):
+        import json
+        import urllib.error
+        import urllib.request
+        import admin_web as aw
+        s = fm.demarrer_application(self.cfg, Path(self.tmp.name), {MOI}, port=0, hote="127.0.0.1")
+        self.serveurs.append(s)
+        app = f"http://127.0.0.1:{s.server_address[1]}"
+
+        def appel(chemin, corps=None, cookie=None):
+            h = {"Content-Type": "application/json", "X-FiltreMail": "admin"} if corps is not None else {}
+            if cookie:
+                h["Cookie"] = cookie
+            req = urllib.request.Request(app + chemin, headers=h,
+                                         data=json.dumps(corps).encode() if corps is not None else None)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read().decode(), dict(r.headers)
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode(), dict(e.headers)
+
+        # Sans clé : page de connexion, données inaccessibles
+        statut, corps, _ = appel("/")
+        self.assertEqual(statut, 200)
+        self.assertIn("Clé de l'application", corps)
+        self.assertEqual(appel("/api/etat")[0], 401)
+        self.assertEqual(appel("/api/autoriser", {"valeur": "a@b.fr"})[0], 401)
+        self.assertFalse(self.base.est_autorise("a@b.fr"))
+
+        # La clé s'obtient dans le panneau Home Assistant, jamais par l'application
+        _, j = self.post("/api/cle", {})
+        cle = j["cle"]
+        self.assertRegex(cle, r"^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$")
+        self.assertEqual(self.post("/api/cle", {})[1]["cle"], cle, "clé stable")
+        self.assertEqual(appel("/api/cle", {}, cookie="x")[0], 401)
+
+        # Mauvaise clé, puis bonne clé (saisie en minuscules, sans tirets)
+        self.assertEqual(appel("/connexion", {"cle": "AAAAA-BBBBB-CCCCC-DDDDD"})[0], 403)
+        statut, _, h = appel("/connexion", {"cle": cle.lower().replace("-", " ")})
+        self.assertEqual(statut, 200)
+        self.assertIn("HttpOnly", h["Set-Cookie"])
+        cookie = h["Set-Cookie"].split(";")[0]
+        statut, corps, _ = appel("/", cookie=cookie)
+        self.assertIn("Se déconnecter", corps)
+        self.assertNotIn("Afficher la clé", corps, "pas d'onglet clé dans l'application")
+        self.assertEqual(appel("/api/cle", {}, cookie=cookie)[0], 404)
+        statut, corps, _ = appel("/api/autoriser", {"valeur": "a@b.fr"}, cookie=cookie)
+        self.assertEqual(statut, 200, corps)
+        self.assertTrue(self.base.est_autorise("a@b.fr"))
+
+        # Nouvelle clé : l'ancien cookie ne vaut plus rien
+        self.assertNotEqual(self.post("/api/cle", {"nouvelle": True})[1]["cle"], cle)
+        self.assertEqual(appel("/api/etat", cookie=cookie)[0], 401)
+
+        # Trop d'essais : blocage
+        for _ in range(aw.ESSAIS_MAX):
+            appel("/connexion", {"cle": "faux"})
+        self.assertEqual(appel("/connexion", {"cle": cle})[0], 429)
+
+    def test_reseau_local_seulement(self):
+        import admin_web as aw
+        for ip in ("192.168.1.20", "10.0.0.5", "172.30.32.1", "127.0.0.1", "100.101.102.103", "::ffff:192.168.1.5"):
+            self.assertTrue(aw.ip_locale(ip), ip)
+        for ip in ("195.101.103.219", "8.8.8.8", "2a01:cb00::1", "pas-une-ip"):
+            self.assertFalse(aw.ip_locale(ip), ip)
+
+
 class TestIdle(AvecFauxServeur):
     def setUp(self):
         super().setUp()

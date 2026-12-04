@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.14.0
+
+- **Application FiltreMail pour PC** (dossier `application-pc` du dépôt) : la page d'administration dans sa propre
+  fenêtre, sans navigateur ni Home Assistant. Elle passe par le port **8101**, accessible seulement depuis le réseau
+  local ou Tailscale et protégé par une clé (onglet **Application PC** du panneau). La clé est demandée une fois par
+  PC ; « Nouvelle clé » déconnecte tous les PC. Après 5 mauvaises clés, l'adresse IP est bloquée 15 minutes.
+
 ## 1.13.1
 
 - Doublons : certains logiciels (Foxmail, Thunderbird…) déplacent un mail en le copiant puis en marquant l'original
