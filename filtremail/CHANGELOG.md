@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0
+
+- Nouvelle option **`masquer_dossier`** (activée par défaut) : le dossier « En attente » est désabonné, donc masqué
+  dans Thunderbird, Outlook, Foxmail et les autres logiciels qui n'affichent que les dossiers abonnés. Le webmail
+  et certains téléphones l'affichent toujours. Désactivez l'option pour le rendre de nouveau visible.
+
 ## 1.12.0
 
 Le dossier « En attente » peut être manipulé sans risque par toute personne qui consulte la boîte :

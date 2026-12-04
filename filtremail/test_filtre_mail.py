@@ -36,6 +36,7 @@ class FauxServeur:
         self.commandes = []
         self.prefixe = ""             # ex. « INBOX. » : le serveur refuse les dossiers hors de ce préfixe
         self.annonce_namespace = False
+        self.abonnes = set()
 
     def ajouter(self, dossier, brut, date=None, lu=False):
         uid = self.prochain
@@ -99,7 +100,13 @@ class FauxIMAP:
         self.s.dossiers.setdefault(self._nom(n), [])
         return "OK", [b""]
 
-    def subscribe(self, n): return "OK", [b""]
+    def subscribe(self, n):
+        self.s.abonnes.add(self._nom(n))
+        return "OK", [b""]
+
+    def unsubscribe(self, n):
+        self.s.abonnes.discard(self._nom(n))
+        return "OK", [b""]
 
     def select(self, n, readonly=False):
         n = self._nom(n)
@@ -300,6 +307,21 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(sorted(s.sujets("INBOX")), ["Commande", "Plans", "Plans v2"])
         self.assertIsNone(self.base.defi("archi@cabinet.fr"))
         self.assertNotIn("Archive 2025", s.sujets("Corbeille"))
+
+    def test_masquer_le_dossier(self):
+        s = self.serveur
+        s.abonnes.add("En attente")
+        with self.assertLogs("filtre_mail", "INFO") as journal:
+            self.cycle()
+        self.assertNotIn("En attente", s.abonnes, "masqué par défaut")
+        self.assertEqual(sum("masqué" in l for l in journal.output), 1)
+        self.cfg["masquer_dossier"] = False
+        self.cycle()
+        self.assertIn("En attente", s.abonnes)
+        self.cfg["simulation"] = True
+        self.cfg["masquer_dossier"] = True
+        self.cycle()
+        self.assertIn("En attente", s.abonnes, "la simulation ne touche à rien")
 
     def test_usurpation_de_mon_adresse(self):
         s = self.serveur

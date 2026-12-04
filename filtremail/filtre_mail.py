@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -158,6 +158,7 @@ DEFAUTS = {
     "jours_avant_renvoi_defi": 3,
     "max_defis_par_heure": 20,
     "dossier_quarantaine": "En attente",
+    "masquer_dossier": True,
     "liste_blanche_domaines": [],
     "liste_blanche_adresses": [],
     "liste_noire": [],
@@ -569,6 +570,7 @@ class Compte:
         self.idle_absent_signale = False
         self.idle_confirme = False
         self.duree_idle = 25 * 60   # durée d'un IDLE avant relance ; réduite si le serveur coupe plus tôt
+        self.abonnement_regle = False
 
     # ---------- connexion
     def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
@@ -743,12 +745,28 @@ class Compte:
                         self.quarantaine, typ, data = essai, typ2, data2
                 if typ == "OK":
                     log.info("[%s] dossier « %s » créé", self.nom, self.quarantaine)
-                    try:
-                        self.imap.subscribe(q(self.quarantaine))
-                    except Exception:
-                        pass
                 else:
                     log.error("[%s] création du dossier « %s » refusée : %s", self.nom, self.quarantaine, data)
+        if self.quarantaine_existe and not self.simulation and not self.abonnement_regle:
+            self.regler_abonnement()
+
+    def regler_abonnement(self):
+        """Masque le dossier « En attente » dans les logiciels de messagerie qui n'affichent que les
+        dossiers « abonnés » (Thunderbird, Outlook, Foxmail…), ou le rend visible."""
+        masquer = bool(self.glob.get("masquer_dossier", True))
+        try:
+            if masquer:
+                typ, data = self.imap.unsubscribe(q(self.quarantaine))
+            else:
+                typ, data = self.imap.subscribe(q(self.quarantaine))
+        except Exception as e:
+            typ, data = "NO", [str(e).encode()]
+        self.abonnement_regle = True
+        if typ == "OK":
+            log.info("[%s] dossier « %s » %s", self.nom, self.quarantaine,
+                     "masqué (désabonné) dans les logiciels de messagerie" if masquer else "visible (abonné)")
+        else:
+            log.warning("[%s] réglage de la visibilité du dossier « %s » refusé : %s", self.nom, self.quarantaine, data)
 
     def prefixe_personnel(self) -> str:
         """Préfixe des dossiers personnels annoncé par le serveur (NAMESPACE), ex. « INBOX. »."""

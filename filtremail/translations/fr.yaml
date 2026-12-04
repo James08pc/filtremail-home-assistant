@@ -17,6 +17,12 @@ configuration:
     name: Défis maximum par heure
   dossier_quarantaine:
     name: Dossier d'attente
+  masquer_dossier:
+    name: Masquer le dossier d'attente
+    description: >-
+      Cache le dossier d'attente dans Thunderbird, Outlook, Foxmail… (logiciels qui n'affichent que
+      les dossiers abonnés). Le webmail et certains téléphones l'affichent quand même. Les mails en
+      attente se gèrent alors depuis le panneau FiltreMail.
   liste_blanche_domaines:
     name: Domaines toujours autorisés
     description: Exemple impots.gouv.fr (sans @).

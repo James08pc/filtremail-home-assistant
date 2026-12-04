@@ -12,6 +12,14 @@ Les destinataires de vos mails envoyés passent automatiquement en liste blanche
 
 ### Si d'autres personnes consultent la boîte
 
+Par défaut (option `masquer_dossier`), le dossier « En attente » est **masqué** dans Thunderbird, Outlook, Foxmail et les autres logiciels qui n'affichent que les dossiers « abonnés ». Le webmail et certains téléphones l'affichent quand même. Les mails en attente se gèrent alors depuis le panneau **FiltreMail** de Home Assistant.
+
+Si un logiciel affiche encore le dossier :
+- **Thunderbird** : clic droit sur le compte, *Abonner…*, puis vérifier que « En attente » est décoché. L'option *Paramètres du compte, Paramètres serveur, Avancé, « N'afficher que les dossiers abonnés »* doit être cochée (c'est le réglage par défaut).
+- **Outlook** : *Paramètres du compte, Plus de paramètres, Avancé*, cocher « N'afficher que les dossiers abonnés ».
+- **Foxmail** : clic droit sur le compte, gestion des abonnements aux dossiers IMAP, puis décocher « En attente ».
+
+
 Le dossier « En attente » peut être ouvert par tout le monde, sans risque pour le tri :
 
 | Ce que fait la personne | Résultat |

@@ -1,5 +1,5 @@
 name: "FiltreMail"
-version: "1.12.0"
+version: "1.13.0"
 slug: "filtremail"
 description: "Filtre anti-pub par challenge-réponse pour vos boîtes mail (IONOS, IMAP)"
 url: "https://github.com/James08pc/filtremail-home-assistant"
@@ -25,6 +25,7 @@ options:
   jours_avant_renvoi_defi: 3
   max_defis_par_heure: 20
   dossier_quarantaine: "En attente"
+  masquer_dossier: true
   liste_blanche_domaines:
     - "chorus-pro.gouv.fr"
     - "impots.gouv.fr"
@@ -49,6 +50,7 @@ schema:
   jours_avant_renvoi_defi: int(1,30)
   max_defis_par_heure: int(1,200)
   dossier_quarantaine: str
+  masquer_dossier: bool?
   liste_blanche_domaines:
     - str
   liste_blanche_adresses:
