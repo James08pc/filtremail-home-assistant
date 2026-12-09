@@ -329,6 +329,30 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(sorted(s.sujets("INBOX")), ["Devis 1", "Devis 2"], "chaque mail une seule fois")
         self.assertEqual(s.sujets("En attente"), ["Devis 1"], "l'original marqué supprimé n'a pas bougé")
 
+    def test_expediteur_au_nom_mal_forme(self):
+        for entete, attendu in [
+                ("=?utf-8?q?Dupont=2C_Jean?= <Jean@Dupont.fr>", "jean@dupont.fr"),
+                ("Dupont, Jean <jean@dupont.fr>", "jean@dupont.fr"),
+                ("=?UTF-8?B?Vm90cmUgZG9jdW1lbnQgdW5pcXVlIDogRFVFUlA=?= <info@duerp.fr>", "info@duerp.fr"),
+                ("Votre document unique", ""), ("<>", ""), ("Nom <x@local>", "")]:
+            self.assertEqual(fm.extraire_adresse(entete), attendu, entete)
+        brut = fabriquer("x@x.fr", "Sans From").replace(b"From: x@x.fr", b"From: Votre document unique")
+        self.assertEqual(fm.adresse_expediteur(email.message_from_bytes(
+            brut.replace(b"Subject:", b"Sender: envoi@duerp.fr\nSubject:"))), "envoi@duerp.fr")
+
+    def test_reprise_des_expediteurs_illisibles(self):
+        s = self.serveur
+        self.cycle()
+        brut = fabriquer("=?utf-8?q?Service=2C_DUERP?= <contact@duerp.fr>", "Votre document unique")
+        s.ajouter("En attente", brut)
+        cle = fm.cle_message(email.message_from_bytes(brut))
+        self.base.mettre_en_quarantaine(MOI, cle, "", "Votre document unique")   # lu par une ancienne version
+        with self.assertLogs("filtre_mail", "INFO") as journal:
+            self.cycle()
+        self.assertTrue(any("relu correctement" in l for l in journal.output), journal.output)
+        self.assertEqual(self.base.db.execute("SELECT adresse FROM quarantaine WHERE cle=?", (cle,)).fetchone()[0],
+                         "contact@duerp.fr")
+
     def test_masquer_le_dossier(self):
         s = self.serveur
         s.abonnes.add("En attente")

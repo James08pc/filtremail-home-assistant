@@ -585,7 +585,7 @@ function afficherAttente() {
   corps.textContent = "";
   for (const e of donnees.en_attente) {
     const tr = document.createElement("tr");
-    const td0 = cellule(tr, e.adresse, "val");
+    const td0 = cellule(tr, e.adresse || "Expéditeur illisible", "val");
     const s = document.createElement("div"); s.className = "petit"; s.style.fontWeight = "400";
     s.style.color = "var(--doux)"; s.textContent = (e.nb > 1 ? e.nb + " mails — dernier : " : "") + e.sujet;
     td0.appendChild(s);
@@ -593,6 +593,11 @@ function afficherAttente() {
     const bx = document.createElement("div"); bx.textContent = "→ " + e.compte; tdd.appendChild(bx);
     cellule(tr, e.defi_le ? "Défi envoyé le " + date(e.defi_le) : "Pas de défi (pub, robot…)", "petit opt");
     const td = cellule(tr, "", "boutons");
+    if (!e.adresse) {
+      td.className = "petit"; td.textContent = "Mail sans adresse d'expéditeur valable : il partira à la corbeille tout seul.";
+      corps.appendChild(tr);
+      continue;
+    }
     const dom = e.adresse.split("@")[1] || "";
     bouton(td, "Autoriser", "", () => appeler("api/autoriser", {valeur: e.adresse}), "Ajoute l'adresse et remet ses mails dans la boîte de réception");
     bouton(td, "Renvoyer le défi", "second", () => { if (confirm("Envoyer maintenant un nouveau mail de confirmation à " + e.adresse + " ?")) appeler("api/renvoyer", {valeur: e.adresse}); }, "Envoie tout de suite un nouveau mail de confirmation");

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.14.1
+
+- Expéditeur « illisible » à tort : quand le nom de l'expéditeur contient une virgule ou un « : » (souvent un nom
+  encodé, ex. « Service, DUERP »), Python 3.12 refuse l'en-tête et l'adresse était perdue. Le mail partait en attente
+  sans défi, et « Autoriser » répondait « Adresse invalide ». L'adresse est maintenant lue sur l'en-tête brut, avec
+  repli sur l'adresse entre < >, puis sur l'en-tête Sender. Les mails déjà en attente sont relus au démarrage.
+- Page d'administration : un mail vraiment sans adresse n'affiche plus de boutons inutilisables.
+
 ## 1.14.0
 
 - **Application FiltreMail pour PC** (dossier `application-pc` du dépôt) : la page d'administration dans sa propre

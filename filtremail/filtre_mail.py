@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -207,8 +207,36 @@ def decoder_entete(valeur) -> str:
         return str(valeur)
 
 
+ADRESSE_VALIDE = re.compile(r"^[^@\s<>()\[\],;:\"]+@[^@\s<>()\[\],;:\"]+\.[^@\s<>()\[\],;:\"]+$")
+
+
+def extraire_adresse(valeur) -> str:
+    """Adresse d'un en-tête From : « Nom <nom@exemple.fr> », même quand le nom est mal formé."""
+    brut = " ".join(str(valeur or "").split())
+    # 1. Sur l'en-tête brut : un nom encodé (=?utf-8?...?=) qui contient une virgule ou un « : » une fois
+    #    décodé ne trompe pas l'analyse (Python 3.12 refuse ces en-têtes ambigus et ne rend plus rien).
+    for _, adr in email.utils.getaddresses([brut]):
+        adr = adr.strip().lower()
+        if ADRESSE_VALIDE.match(adr):
+            return adr
+    # 2. Repli : la dernière adresse entre < >, sinon la première adresse visible dans l'en-tête décodé.
+    texte = decoder_entete(brut)
+    chevrons = re.findall(r"<\s*([^<>\s]+@[^<>\s]+)\s*>", texte)
+    candidats = chevrons[::-1] or re.findall(r"[^\s<>()\[\],;:\"']+@[^\s<>()\[\],;:\"']+", texte)
+    for adr in candidats:
+        adr = adr.strip().strip(".").lower()
+        if ADRESSE_VALIDE.match(adr):
+            return adr
+    return ""
+
+
 def adresse_expediteur(msg: Message) -> str:
-    return email.utils.parseaddr(decoder_entete(msg.get("From")))[1].strip().lower()
+    for entete in ("From", "Sender"):
+        for valeur in msg.get_all(entete) or []:
+            adr = extraire_adresse(valeur)
+            if adr:
+                return adr
+    return ""
 
 
 def domaine_de(adresse: str) -> str:
@@ -519,6 +547,14 @@ class Base:
         return self.db.execute("SELECT 1 FROM quarantaine WHERE compte=? AND adresse=?",
                                (compte, adresse)).fetchone() is not None
 
+    def cles_illisibles(self, compte) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT cle FROM quarantaine WHERE compte=? AND adresse=''",
+                                              (compte,))}
+
+    def corriger_expediteur(self, compte, cle, adresse):
+        self.db.execute("UPDATE quarantaine SET adresse=? WHERE compte=? AND cle=?", (adresse, compte, cle))
+        self.db.commit()
+
     def sortir_de_quarantaine(self, compte, adresse):
         self.db.execute("DELETE FROM quarantaine WHERE compte=? AND adresse=?", (compte, adresse))
         self.db.commit()
@@ -572,6 +608,7 @@ class Compte:
         self.idle_confirme = False
         self.duree_idle = 25 * 60   # durée d'un IDLE avant relance ; réduite si le serveur coupe plus tôt
         self.abonnement_regle = False
+        self.illisibles_repris = False
 
     # ---------- connexion
     def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
@@ -1110,11 +1147,36 @@ class Compte:
             self.imap.expunge()
             log.info("[%s] %d mail(s) non validé(s) depuis %d jours supprimés", self.nom, len(uids), jours)
 
+    def reprendre_illisibles(self):
+        """Mails mis en attente avec un expéditeur illisible (versions précédentes) : nouvelle lecture."""
+        if self.illisibles_repris or not self.quarantaine_existe:
+            return
+        self.illisibles_repris = True
+        cles = self.base.cles_illisibles(self.nom)
+        if not cles:
+            return
+        self.selectionner(self.quarantaine, lecture_seule=True)
+        typ, data = self.imap.uid("SEARCH", None, "ALL", "UNDELETED")
+        uids = [x.decode() for x in (data[0] or b"").split()] if typ == "OK" else []
+        repris = 0
+        for i in range(0, len(uids), 200):
+            typ, data = self.imap.uid("FETCH", ",".join(uids[i:i + 200]), "(BODY.PEEK[HEADER])")
+            for item in data or []:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    m = email.message_from_bytes(item[1])
+                    cle, adr = cle_message(m), adresse_expediteur(m)
+                    if adr and cle in cles:
+                        self.base.corriger_expediteur(self.nom, cle, adr)
+                        repris += 1
+        if repris:
+            log.info("[%s] %d mail(s) en attente : expéditeur relu correctement", self.nom, repris)
+
     def cycle(self):
         self.connecter()
         try:
             self.importer_envoyes()
             self.traiter_reception()
+            self.reprendre_illisibles()
             self.expirer()
         finally:
             self.fermer()
