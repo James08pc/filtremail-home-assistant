@@ -443,6 +443,14 @@ td.boutons{text-align:right;white-space:nowrap}td.boutons button{margin-left:6px
 #message{min-height:22px;margin:0 0 12px;font-weight:500}
 #message.ok{color:var(--vert)}#message.err{color:var(--rouge)}
 .cache{display:none}
+.menu{position:relative;display:inline-block}
+.menu .choix{position:absolute;right:0;top:calc(100% + 4px);z-index:10;min-width:240px;background:var(--carte);
+border:1px solid var(--bord);border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.15);padding:4px;text-align:left}
+.menu .choix.cache{display:none}
+.menu .choix button{display:block;width:100%;margin:0;padding:9px 12px;border:0;border-radius:6px;background:none;
+color:var(--texte);font-size:.9rem;text-align:left;cursor:pointer;white-space:nowrap}
+.menu .choix button:hover,.menu .choix button:focus{background:var(--surbrillance)}
+#p-attente td.val{min-width:200px}
 p.deco{text-align:right;margin:0 0 8px}code{background:var(--accent2);padding:1px 5px;border-radius:4px}
 h2{font-size:1.05rem;margin:4px 0 8px}p.aide{color:var(--doux);margin:0 0 14px;line-height:1.5}
 .bloc{padding:4px 0 18px;border-bottom:1px solid var(--bord);margin-bottom:18px}.bloc:last-child{border:0;margin:0}
@@ -483,6 +491,32 @@ function bouton(parent, texte, classe, action, titre) {
   parent.appendChild(b);
   return b;
 }
+// Bouton avec menu déroulant : [{texte, action, titre}] ; un seul choix = bouton simple
+function menu(parent, texte, classe, choix) {
+  if (choix.length === 1) return bouton(parent, texte, classe, choix[0].action, choix[0].titre);
+  const m = document.createElement("span"); m.className = "menu";
+  const b = bouton(m, texte + " ▾", classe, null);
+  b.disabled = false;
+  b.setAttribute("aria-haspopup", "true");
+  const liste = document.createElement("div"); liste.className = "choix cache";
+  for (const c of choix) {
+    const o = document.createElement("button");
+    o.type = "button"; o.textContent = c.texte; if (c.titre) o.title = c.titre;
+    o.onclick = ev => { ev.stopPropagation(); liste.classList.add("cache"); c.action(); };
+    liste.appendChild(o);
+  }
+  b.onclick = ev => {
+    ev.stopPropagation();
+    const ouvert = !liste.classList.contains("cache");
+    for (const l of document.querySelectorAll(".menu .choix")) l.classList.add("cache");
+    if (!ouvert) liste.classList.remove("cache");
+  };
+  m.appendChild(liste);
+  parent.appendChild(m);
+  return m;
+}
+document.addEventListener("click", () => { for (const l of document.querySelectorAll(".menu .choix")) l.classList.add("cache"); });
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") for (const l of document.querySelectorAll(".menu .choix")) l.classList.add("cache"); });
 function message(texte, ok) {
   const m = $("#message");
   m.textContent = texte;
@@ -599,10 +633,18 @@ function afficherAttente() {
       continue;
     }
     const dom = e.adresse.split("@")[1] || "";
-    bouton(td, "Autoriser", "", () => appeler("api/autoriser", {valeur: e.adresse}), "Ajoute l'adresse et remet ses mails dans la boîte de réception");
+    const domaineOk = dom && !PUBLIQUES.has(dom);
+    const autoriser = [{texte: "Cette adresse : " + e.adresse, titre: "Ajoute l'adresse et remet ses mails dans la boîte de réception",
+                        action: () => appeler("api/autoriser", {valeur: e.adresse})}];
+    if (domaineOk) autoriser.push({texte: "Tout le domaine " + dom, titre: "Autorise toutes les adresses de " + dom,
+                        action: () => { if (confirm("Autoriser toutes les adresses de " + dom + " ?")) appeler("api/autoriser", {valeur: dom}); }});
+    menu(td, "Autoriser", "", autoriser);
     bouton(td, "Renvoyer le défi", "second", () => { if (confirm("Envoyer maintenant un nouveau mail de confirmation à " + e.adresse + " ?")) appeler("api/renvoyer", {valeur: e.adresse}); }, "Envoie tout de suite un nouveau mail de confirmation");
-    if (dom && !PUBLIQUES.has(dom)) bouton(td, "Tout " + dom, "second", () => { if (confirm("Autoriser toutes les adresses de " + dom + " ?")) appeler("api/autoriser", {valeur: dom}); }, "Autorise tout le domaine");
-    bouton(td, "Bloquer", "danger", () => { if (confirm("Mettre " + e.adresse + " en liste noire ?\nSes mails en attente vont à la corbeille et ses prochains mails seront écartés sans défi.")) appeler("api/bloquer", {valeur: e.adresse}); }, "Liste noire + mails en attente à la corbeille");
+    const bloquer = [{texte: "Cette adresse : " + e.adresse, titre: "Liste noire + mails en attente à la corbeille",
+                      action: () => { if (confirm("Mettre " + e.adresse + " en liste noire ?\nSes mails en attente vont à la corbeille et ses prochains mails seront écartés sans défi.")) appeler("api/bloquer", {valeur: e.adresse}); }}];
+    if (domaineOk) bloquer.push({texte: "Tout le domaine " + dom, titre: "Liste noire pour toutes les adresses de " + dom,
+                      action: () => { if (confirm("Mettre TOUT le domaine " + dom + " en liste noire ?\nToutes ses adresses (et ses sous-domaines) seront écartées sans défi, et leurs mails en attente iront à la corbeille.")) appeler("api/bloquer", {valeur: dom}); }});
+    menu(td, "Bloquer", "danger", bloquer);
     bouton(td, "Supprimer", "danger", () => { if (confirm("Supprimer la demande de " + e.adresse + " ?\nSes mails en attente (toutes boîtes) vont à la corbeille. S'il réécrit, il recevra un nouveau défi.")) appeler("api/supprimer", {valeur: e.adresse}); }, "Mails en attente à la corbeille, sans bloquer");
     corps.appendChild(tr);
   }

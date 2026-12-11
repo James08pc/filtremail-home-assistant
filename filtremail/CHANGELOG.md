@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.0
+
+- Onglet **En attente** : les boutons **Autoriser ▾** et **Bloquer ▾** proposent « Cette adresse » ou « Tout le domaine ».
+  Bloquer un domaine l'inscrit en liste noire (sous-domaines compris) et met à la corbeille ses mails en attente.
+  Les messageries grand public (gmail.com, orange.fr…) n'ont que le choix de l'adresse.
+
 ## 1.14.1
 
 - Expéditeur « illisible » à tort : quand le nom de l'expéditeur contient une virgule ou un « : » (souvent un nom
