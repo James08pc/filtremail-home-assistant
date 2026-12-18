@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.16.0
+
+- **Liste noire** : les mails d'un expéditeur bloqué partent directement à la corbeille, sans passer par
+  « En attente » (avant, ils y restaient jusqu'à expiration).
+- Au démarrage, les demandes encore en attente d'expéditeurs déjà bloqués sont retirées et leurs mails mis à la
+  corbeille.
+
 ## 1.15.0
 
 - Onglet **En attente** : les boutons **Autoriser ▾** et **Bloquer ▾** proposent « Cette adresse » ou « Tout le domaine ».

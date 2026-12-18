@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -609,6 +609,7 @@ class Compte:
         self.duree_idle = 25 * 60   # durée d'un IDLE avant relance ; réduite si le serveur coupe plus tôt
         self.abonnement_regle = False
         self.illisibles_repris = False
+        self.liste_noire_nettoyee = False
 
     # ---------- connexion
     def ouvrir_imap(self) -> imaplib.IMAP4_SSL:
@@ -940,7 +941,7 @@ class Compte:
                 log.info("[%s] premier passage : les mails déjà présents ne sont pas filtrés", self.nom)
                 return
         dernier = int(self.base.lire(self.nom, "inbox_dernier_uid", 0))
-        a_isoler, a_jeter, a_liberer = [], [], set()
+        a_isoler, a_jeter, a_liberer, a_bloquer = [], [], set(), []
         uids = self.uids_apres(dernier)
         for uid in uids:
             try:
@@ -950,11 +951,14 @@ class Compte:
                 action = ("garder", None)
             if action[0] == "isoler":
                 a_isoler.append(uid)
+            elif action[0] == "bloquer":
+                a_bloquer.append(uid)
             elif action[0] in ("liberer", "liberer_et_jeter"):
                 a_liberer.add(action[1])
                 if action[0] == "liberer_et_jeter":
                     a_jeter.append(uid)
         self.deplacer(a_isoler, self.quarantaine)
+        self.supprimer(a_bloquer)
         if a_jeter and self.dossier_corbeille:
             # La réponse au défi ne contient que le mot : inutile de l'encombrer dans la boîte.
             self.deplacer(a_jeter, self.dossier_corbeille)
@@ -992,9 +996,9 @@ class Compte:
         if self.base.sur_liste_noire(adresse) or any(
                 adresse == n.lower() or dom == n.lower().lstrip("@") or dom.endswith("." + n.lower().lstrip("@"))
                 for n in g["liste_noire"]):
-            log.info("[%s] LISTE NOIRE  %s — %s", self.nom, adresse, sujet)
-            self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
-            return ("isoler", None)
+            # Expéditeur bloqué : directement à la corbeille, il n'apparaît jamais « En attente »
+            log.info("[%s] LISTE NOIRE (à la corbeille)  %s — %s", self.nom, adresse, sujet)
+            return ("bloquer", None)
         motif = self.base.pourquoi_autorise(adresse)
         if motif:
             log.info("[%s] ACCEPTÉ (%s : %s)  %s — %s", self.nom, ORIGINES.get(motif[1], motif[1]),
@@ -1082,6 +1086,32 @@ class Compte:
             if m is not None and adresse_expediteur(m) == adresse:
                 uids.append(uid)
         return uids
+
+    def supprimer(self, uids: list[int]):
+        """Met ces mails (dossier sélectionné) à la corbeille, ou les efface s'il n'y en a pas."""
+        if not uids:
+            return
+        if self.dossier_corbeille:
+            self.deplacer(uids, self.dossier_corbeille)
+        elif not self.simulation:
+            self.imap.uid("STORE", ",".join(map(str, uids)), "+FLAGS.SILENT", r"(\Deleted)")
+            self.imap.expunge()
+
+    def nettoyer_liste_noire(self):
+        """Demandes encore « En attente » d'expéditeurs bloqués depuis (ou par une version précédente) :
+        leurs mails partent à la corbeille, une fois par démarrage."""
+        if self.liste_noire_nettoyee or not self.quarantaine_existe:
+            return
+        self.liste_noire_nettoyee = True
+        noire = {n.lower().lstrip("@") for n in self.glob["liste_noire"]}
+        adresses = [a for (a,) in self.base.db.execute(
+                        "SELECT DISTINCT adresse FROM quarantaine WHERE compte=? AND adresse<>''", (self.nom,))
+                    if self.base.sur_liste_noire(a) or a in noire
+                    or any(domaine_de(a) == n or domaine_de(a).endswith("." + n) for n in noire)]
+        total = sum(self.jeter(a) for a in adresses)
+        if adresses:
+            log.info("[%s] %d expéditeur(s) de la liste noire retiré(s) de « En attente » (%d mail(s) à la corbeille)",
+                     self.nom, len(adresses), total)
 
     def jeter(self, adresse: str) -> int:
         """Met à la corbeille les mails en attente de cet expéditeur. Renvoie leur nombre."""
@@ -1177,6 +1207,7 @@ class Compte:
             self.importer_envoyes()
             self.traiter_reception()
             self.reprendre_illisibles()
+            self.nettoyer_liste_noire()
             self.expirer()
         finally:
             self.fermer()

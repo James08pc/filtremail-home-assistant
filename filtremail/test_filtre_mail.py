@@ -353,6 +353,19 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(self.base.db.execute("SELECT adresse FROM quarantaine WHERE cle=?", (cle,)).fetchone()[0],
                          "contact@duerp.fr")
 
+    def test_anciennes_demandes_de_la_liste_noire(self):
+        s = self.serveur
+        self.cycle()
+        s.ajouter("INBOX", fabriquer("news@pub.fr", "Promo"))
+        s.ajouter("INBOX", fabriquer("client@neuf.fr", "Devis"))
+        self.cycle()
+        self.assertEqual(sorted(s.sujets("En attente")), ["Devis", "Promo"])
+        self.base.noircir("@pub.fr", "manuel")     # bloqué après coup (ou par une version précédente)
+        self.cycle()
+        self.assertEqual(s.sujets("En attente"), ["Devis"])
+        self.assertIn("Promo", s.sujets("Corbeille"))
+        self.assertFalse(self.base.en_quarantaine_chez(MOI, "news@pub.fr"))
+
     def test_masquer_le_dossier(self):
         s = self.serveur
         s.abonnes.add("En attente")
@@ -644,11 +657,13 @@ class TestAdmin(AvecFauxServeur):
         self.assertEqual(self.post("/api/bloquer", {"valeur": "orange.fr"})[0], 400, "domaine grand public")
         _, etat, _ = self.requete("/api/etat")
         self.assertEqual({e["valeur"] for e in etat["liste_noire"]}, {"@promo.fr", "pub@promo.fr"})
-        # Un mail d'un domaine bloqué part en attente sans défi
+        # Un mail d'un domaine bloqué part directement à la corbeille, sans défi ni passage « En attente »
         envoyes = len(self.serveur.envoyes_smtp)
         self.serveur.ajouter("INBOX", fabriquer("x@news.promo.fr", "Soldes"))
         self.cycle()
-        self.assertIn("Soldes", self.serveur.sujets("En attente"))
+        self.assertIn("Soldes", self.serveur.sujets("Corbeille"))
+        self.assertNotIn("Soldes", self.serveur.sujets("En attente"))
+        self.assertNotIn("x@news.promo.fr", [e["adresse"] for e in self.requete("/api/etat")[1]["en_attente"]])
         self.assertEqual(len(self.serveur.envoyes_smtp), envoyes)
         statut, r = self.post("/api/retirer", {"valeurs": ["@promo.fr", "pub@promo.fr"], "liste": "noire"})
         self.assertEqual(statut, 200, r)

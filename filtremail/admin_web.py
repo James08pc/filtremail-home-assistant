@@ -211,7 +211,7 @@ class Admin:
         finally:
             base.db.close()
         log.info("administration : %s ajouté à la liste noire", v)
-        msg = (f"{v} ajouté à la liste noire : ses prochains mails iront directement en attente, sans défi."
+        msg = (f"{v} ajouté à la liste noire : ses prochains mails iront directement à la corbeille."
                if nouveau else f"{v} est déjà dans la liste noire.")
         # Ses demandes en attente sont supprimées dans la foulée
         if self.supprimer_en_attente:
