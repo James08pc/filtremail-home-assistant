@@ -44,7 +44,7 @@ from html import escape
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 log = logging.getLogger("filtre_mail")
 
 # Mots sans accents, faciles à taper au téléphone.
@@ -341,6 +341,17 @@ def raison_sans_defi(msg: Message, adresse: str) -> str | None:
     if auth and "spf=pass" not in auth and "dkim=pass" not in auth:
         return "expéditeur non authentifié (SPF/DKIM)"
     return None
+
+
+def usurpation_constatee(msg: Message) -> bool:
+    """Le serveur de réception a-t-il jugé l'adresse d'expéditeur fausse (DMARC, ou SPF sans DKIM valide) ?
+    Une simple absence de SPF/DKIM ne suffit pas : beaucoup de petits domaines n'en ont pas."""
+    entetes = [str(a).lower() for a in msg.get_all("Authentication-Results") or []]
+    # Le premier en-tête vient de votre serveur ; ceux d'un autre serveur ont pu être écrits par l'expéditeur.
+    auth = " ".join(a for a in entetes if a.split(";")[0].split() == entetes[0].split(";")[0].split())
+    if "dmarc=pass" in auth:
+        return False
+    return "dmarc=fail" in auth or (re.search(r"spf=(soft)?fail", auth) is not None and "dkim=pass" not in auth)
 
 
 def mot_espace(mot: str) -> str:
@@ -1000,6 +1011,11 @@ class Compte:
             log.info("[%s] LISTE NOIRE (à la corbeille)  %s — %s", self.nom, adresse, sujet)
             return ("bloquer", None)
         motif = self.base.pourquoi_autorise(adresse)
+        if motif and usurpation_constatee(msg) and not self.base.lire(self.nom, "remis:" + cle):
+            log.warning("[%s] EN ATTENTE (expéditeur autorisé, mais adresse usurpée selon SPF/DKIM/DMARC)  %s — %s",
+                        self.nom, adresse, sujet)
+            self.base.mettre_en_quarantaine(self.nom, cle, adresse, sujet)
+            return ("isoler", None)
         if motif:
             log.info("[%s] ACCEPTÉ (%s : %s)  %s — %s", self.nom, ORIGINES.get(motif[1], motif[1]),
                      motif[0], adresse, sujet)
@@ -1136,6 +1152,10 @@ class Compte:
             # Lu par quelqu'un dans « En attente » : il revient non lu, pour ne pas passer inaperçu.
             self.imap.uid("STORE", ",".join(map(str, a_bouger)), "-FLAGS.SILENT", r"(\Seen)")
         self.deplacer(a_bouger, "INBOX")
+        # Remis par vous : ces mails ne repartent pas en attente à la relecture de la boîte de réception.
+        for (cle,) in self.base.db.execute("SELECT cle FROM quarantaine WHERE compte=? AND adresse=?",
+                                           (self.nom, adresse)).fetchall():
+            self.base.ecrire(self.nom, "remis:" + cle, 1)
         self.base.sortir_de_quarantaine(self.nom, adresse)
         if a_bouger:
             log.info("[%s] %d mail(s) de %s remis dans la boîte de réception", self.nom, len(a_bouger), adresse)

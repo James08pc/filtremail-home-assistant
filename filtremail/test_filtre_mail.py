@@ -390,6 +390,38 @@ class TestFiltre(AvecFauxServeur):
         self.assertEqual(s.sujets("INBOX"), ["Note pour moi"])
         self.assertEqual(s.envoyes_smtp, [])
 
+    def test_usurpation_d_un_expediteur_autorise(self):
+        s = self.serveur
+        self.cycle()
+        self.base.autoriser("@impots.gouv.fr", "config")
+        faux = {"Authentication-Results": "mx.ionos.fr; spf=pass smtp.mailfrom=pirate.ru; dmarc=fail"}
+        s.ajouter("INBOX", fabriquer("a@impots.gouv.fr", "Remboursement", entetes=faux))
+        s.ajouter("INBOX", fabriquer("a@impots.gouv.fr", "Avis", entetes={
+            "Authentication-Results": "mx.ionos.fr; spf=pass; dkim=pass; dmarc=pass"}))
+        s.ajouter("INBOX", fabriquer("a@impots.gouv.fr", "Sans contrôle"))
+        self.cycle()
+        self.assertEqual(s.sujets("INBOX"), ["Avis", "Sans contrôle"])
+        self.assertEqual(s.sujets("En attente"), ["Remboursement"])
+        self.assertEqual(s.envoyes_smtp, [])
+        # Remis depuis la page d'administration : il reste dans la boîte aux cycles suivants
+        fm.autoriser_et_liberer(self.cfg, Path(self.tmp.name) / "t.db", {MOI}, "a@impots.gouv.fr", "manuel")
+        self.cycle()
+        self.cycle()
+        self.assertIn("Remboursement", s.sujets("INBOX"))
+        self.assertEqual(s.sujets("En attente"), [])
+
+    def test_verdict_d_usurpation(self):
+        for entetes, attendu in [
+                (["mx.fr; spf=fail; dkim=none"], True), (["mx.fr; spf=softfail"], True),
+                (["mx.fr; spf=fail; dkim=pass"], False), (["mx.fr; spf=none; dkim=none"], False),
+                (["mx.fr; spf=fail; dmarc=pass"], False), ([], False),
+                (["mx.fr; spf=fail", "mx.fr; dkim=pass"], False),
+                (["mx.fr; spf=fail", "pirate.ru; dkim=pass; dmarc=pass"], True)]:
+            m = email.message.Message()
+            for e in entetes:
+                m["Authentication-Results"] = e
+            self.assertEqual(fm.usurpation_constatee(m), attendu, entetes)
+
     def test_simulation_ne_touche_rien(self):
         s = self.serveur
         s.ajouter("INBOX", fabriquer("inconnu@ailleurs.fr", "Devis"))
