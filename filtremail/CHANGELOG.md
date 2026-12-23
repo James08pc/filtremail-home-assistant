@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.0
+
+- **Sécurité** : un mail qui se fait passer pour un expéditeur de la liste blanche (contrôle DMARC en échec, ou SPF
+  en échec sans signature DKIM valide) part « En attente » au lieu d'arriver dans la boîte de réception. Si c'est un
+  vrai mail, « Autoriser » ou le déplacer à la main le remet dans la boîte.
+
 ## 1.16.0
 
 - **Liste noire** : les mails d'un expéditeur bloqué partent directement à la corbeille, sans passer par

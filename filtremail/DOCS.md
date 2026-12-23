@@ -89,6 +89,9 @@ Au démarrage, le **Journal** affiche toute la liste blanche avec l'origine de c
 
 La liste blanche apprise (réponses aux défis, mails envoyés, approbations manuelles) est enregistrée dans `/data/filtre_mail.db`. Elle est incluse dans les sauvegardes de Home Assistant.
 
+Un mail d'un expéditeur autorisé est tout de même mis « En attente » si votre messagerie signale une adresse
+usurpée (DMARC en échec, ou SPF en échec sans DKIM valide). Si elle n'ajoute pas ces contrôles, rien ne change.
+
 ## Page d'administration
 
 Le panneau **FiltreMail** de la barre latérale (ou le bouton **Ouvrir l'interface web**
